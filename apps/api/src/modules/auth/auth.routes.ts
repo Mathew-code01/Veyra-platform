@@ -21,6 +21,12 @@ import {
   getConfiguredOAuthProviders,
 } from './oauth.service.js';
 import desktopAuthPlugin from './desktop-auth.routes.js';
+import {
+  authRateLimiter,
+  registerRateLimiter,
+  passwordRecoveryRateLimiter,
+  oauthRateLimiter,
+} from '../../lib/rateLimiter.js';
 
 // Local validation helper using Zod
 function validate<T>(schema: z.ZodType<T>, body: unknown): T {
@@ -36,6 +42,7 @@ const authPlugin: FastifyPluginAsync = async (fastify) => {
   // --- Register ---
   fastify.post(
     '/register',
+    { preHandler: registerRateLimiter },
     async (request, reply) => {
       const requestId = request.id ?? 'unknown';
 
@@ -119,6 +126,7 @@ const authPlugin: FastifyPluginAsync = async (fastify) => {
   // --- Login ---
   fastify.post(
     '/login',
+    { preHandler: authRateLimiter },
     async (request, reply) => {
       const requestId = request.id ?? 'unknown';
 
@@ -151,8 +159,8 @@ const authPlugin: FastifyPluginAsync = async (fastify) => {
             ok: false,
             requestId,
             error: {
-              code: 'LOGIN_FAILED',
-              message: error?.message ?? 'Invalid email or password.',
+              code: 'INVALID_CREDENTIALS',
+              message: 'Invalid email or password.',
               status: 401,
             },
           });
@@ -297,6 +305,7 @@ const authPlugin: FastifyPluginAsync = async (fastify) => {
   // --- Password recovery ---
   fastify.post(
     '/password-recovery',
+    { preHandler: passwordRecoveryRateLimiter },
     async (request, reply) => {
       const requestId = request.id ?? 'unknown';
 
@@ -560,6 +569,7 @@ const authPlugin: FastifyPluginAsync = async (fastify) => {
   // --- OAuth: Initiate authorization ---
   fastify.post(
     '/oauth/authorize',
+    { preHandler: oauthRateLimiter },
     async (request, reply) => {
       const requestId = request.id ?? 'unknown';
 
@@ -622,6 +632,7 @@ const authPlugin: FastifyPluginAsync = async (fastify) => {
   // --- OAuth: Callback (exchange code for session) ---
   fastify.post(
     '/oauth/callback',
+    { preHandler: oauthRateLimiter },
     async (request, reply) => {
       const requestId = request.id ?? 'unknown';
 
