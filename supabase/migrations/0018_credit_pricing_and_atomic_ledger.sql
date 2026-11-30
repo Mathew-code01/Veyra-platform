@@ -390,3 +390,103 @@ grant execute on function public.grant_credits_atomic(uuid, bigint, text, text, 
 grant execute on function public.reserve_credits_atomic(uuid, bigint, text, text, text, integer, text) to service_role;
 grant execute on function public.settle_reservation_atomic(uuid, uuid) to service_role;
 grant execute on function public.release_reservation_atomic(uuid, uuid) to service_role;
+
+-- ---------------------------------------------------------------------------
+-- Full refund / reversal of a verified one-time credit purchase
+-- ---------------------------------------------------------------------------
+
+create or replace function public.refund_credit_purchase_atomic(
+  p_provider_reference text,
+  p_idempotency_key text,
+  p_description text default null
+)
+returns table (ok boolean, balance_cents bigint, applied boolean, error_code text)
+language plpgsql
+security invoker
+set search_path = public
+as $$
+declare
+  v_intent credit_purchase_intents%rowtype;
+  v_account_id uuid;
+  v_balance bigint;
+  v_quantity bigint;
+begin
+  if p_provider_reference is null or length(p_provider_reference) = 0 then
+    return query select false, 0::bigint, false, 'INVALID_REFERENCE';
+    return;
+  end if;
+
+  select * into v_intent
+  from credit_purchase_intents
+  where provider_reference = p_provider_reference
+  for update;
+
+  if not found then
+    return query select false, 0::bigint, false, 'CREDIT_PURCHASE_NOT_FOUND';
+    return;
+  end if;
+  if v_intent.status = 'refunded' then
+    return query select true, 0::bigint, false, null::text;
+    return;
+  end if;
+  if v_intent.status <> 'paid' then
+    return query select false, 0::bigint, false, 'CREDIT_PURCHASE_NOT_PAID';
+    return;
+  end if;
+
+  if p_idempotency_key is not null and exists (
+    select 1 from credit_ledger_transactions where idempotency_key = p_idempotency_key
+  ) then
+    select a.balance_cents into v_balance from credit_accounts a where a.user_id = v_intent.user_id;
+    return query select true, coalesce(v_balance, 0), false, null::text;
+    return;
+  end if;
+
+  v_quantity := coalesce(v_intent.credits_granted_cents, v_intent.credit_quantity);
+  if v_quantity is null or v_quantity <= 0 then
+    return query select false, 0::bigint, false, 'CREDIT_QUANTITY_MISSING';
+    return;
+  end if;
+
+  select a.id, a.balance_cents into v_account_id, v_balance
+  from credit_accounts a
+  where a.user_id = v_intent.user_id
+  for update;
+
+  if v_account_id is null then
+    return query select false, 0::bigint, false, 'CREDIT_ACCOUNT_NOT_FOUND';
+    return;
+  end if;
+
+  -- Never allow a refund to drive the balance negative. A customer who has
+  -- already spent purchased credits requires manual reconciliation.
+  if v_balance < v_quantity then
+    return query select false, v_balance, false, 'INSUFFICIENT_CREDIT_BALANCE_FOR_REFUND';
+    return;
+  end if;
+
+  v_balance := v_balance - v_quantity;
+
+  update credit_accounts
+  set balance_cents = v_balance, updated_at = now()
+  where id = v_account_id;
+
+  insert into credit_ledger_transactions (
+    user_id, credit_account_id, type, amount_cents, balance_after_cents,
+    idempotency_key, reference_type, reference_id, description
+  ) values (
+    v_intent.user_id, v_account_id, 'adjustment', -v_quantity, v_balance,
+    p_idempotency_key, 'credit_purchase_refund', v_intent.id::text,
+    coalesce(p_description, 'Credit purchase refunded')
+  );
+
+  update credit_purchase_intents
+  set status = 'refunded'
+  where id = v_intent.id;
+
+  return query select true, v_balance, true, null::text;
+end;
+$$;
+
+revoke all on function public.refund_credit_purchase_atomic(text, text, text) from public, anon, authenticated;
+grant execute on function public.refund_credit_purchase_atomic(text, text, text) to service_role;

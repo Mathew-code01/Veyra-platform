@@ -1,7 +1,7 @@
 import { getSupabaseAdmin, getSupabaseUser } from '../../integrations/supabase/client.js';
 import { getEnv } from '../../config/env.js';
 import { createPaymentProvider } from './payment-provider.js';
-import { grantCreditsAtomic } from '../credits/credits.service.js';
+import { grantCreditsAtomic, refundCreditPurchaseAtomic } from '../credits/credits.service.js';
 import type { CreditQuote } from '../pricing/pricing-catalogue.js';
 
 /**
@@ -310,6 +310,9 @@ export async function processWebhookEvent(
     case 'charge.success':
       await handleChargeSuccess(adminClient, webhookProvider, provider, payload as any);
       break;
+    case 'refund.processed':
+      await handleRefundProcessed(adminClient, payload as any);
+      break;
     case 'subscription.update':
       await handleSubscriptionUpdated(adminClient, payload as any);
       break;
@@ -524,6 +527,46 @@ async function handleCreditPurchaseCharge(
     .eq('id', intent.id)
     .eq('status', 'pending');
   if (updateError) throw updateError;
+}
+
+/**
+ * Paystack `refund.processed`. Reverse a verified one-time credit purchase
+ * exactly once. Subscription refunds require manual reconciliation for now.
+ */
+async function handleRefundProcessed(
+  adminClient: ReturnType<typeof getSupabaseAdmin>,
+  data: any,
+) {
+  const dataObj = data.data || data;
+  const reference =
+    (typeof dataObj.reference === 'string' && dataObj.reference) ||
+    (typeof dataObj.transaction?.reference === 'string' && dataObj.transaction.reference) ||
+    '';
+  if (!reference) return;
+
+  // Only credit purchases are reversed automatically.
+  const { data: intent, error } = await adminClient
+    .from('credit_purchase_intents')
+    .select('id')
+    .eq('provider_reference', reference)
+    .maybeSingle();
+  if (error) throw error;
+  if (!intent) return;
+
+  const refundKey = `credit_refund:${reference}:${dataObj.id ?? dataObj.refund_reference ?? reference}`;
+  const result = await refundCreditPurchaseAtomic(adminClient, reference, {
+    idempotencyKey: refundKey,
+    description: `Paystack refund ${dataObj.id ?? reference}`,
+  });
+  if (!result.ok && result.error !== 'REFUND_RPC_UNAVAILABLE') {
+    // Record the failure for reconciliation without double-reversing.
+    await adminClient
+      .from('credit_purchase_intents')
+      .update({ provider_event_id: `refund_rejected:${result.error ?? 'unknown'}` })
+      .eq('id', intent.id)
+      .eq('status', 'paid');
+    return;
+  }
 }
 
 async function handleSubscriptionUpdated(

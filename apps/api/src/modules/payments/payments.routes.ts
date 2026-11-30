@@ -28,7 +28,7 @@ const paymentsPlugin: FastifyPluginAsync = async (fastify) => {
       try {
         body = z.object({
           planId: z.string().uuid(),
-          billingInterval: z.enum(['monthly', 'yearly']),
+          billingInterval: z.enum(['weekly', 'monthly', 'yearly']),
           currency: z.string().length(3).transform((value) => value.toUpperCase()),
           successUrl: z.string().url(),
           cancelUrl: z.string().url(),
@@ -195,7 +195,7 @@ const paymentsPlugin: FastifyPluginAsync = async (fastify) => {
     async (request, reply) => {
       const requestId = request.id ?? 'unknown';
 
-      const signature = request.headers['x-paystack-signature'];
+      const signature = request.headers['paystack-signature'] ?? request.headers['x-paystack-signature'];
       if (!signature || typeof signature !== 'string') {
         return reply.status(400).send({
           ok: false,
@@ -280,6 +280,79 @@ const paymentsPlugin: FastifyPluginAsync = async (fastify) => {
             status: 400,
           },
         });
+      }
+    }
+  );
+
+  // --- Payment status by reference (safe retry reconciliation) ---
+  fastify.get(
+    '/status/:reference',
+    async (request, reply) => {
+      const requestId = request.id ?? 'unknown';
+      const reference = (request.params as { reference?: string }).reference ?? '';
+      if (!reference) {
+        return reply.status(400).send({ ok: false, requestId, error: { code: 'VALIDATION_ERROR', message: 'reference is required.', status: 400 } });
+      }
+
+      const authHeader = request.headers.authorization;
+      if (!authHeader?.startsWith('Bearer ')) {
+        return reply.status(401).send({ ok: false, requestId, error: { code: 'UNAUTHORIZED', message: 'Missing or invalid authorization header.', status: 401 } });
+      }
+      const user = await authenticateUser(authHeader.substring(7));
+      if (!user) {
+        return reply.status(401).send({ ok: false, requestId, error: { code: 'UNAUTHORIZED', message: 'Invalid or expired session.', status: 401 } });
+      }
+
+      try {
+        const adminClient = getSupabaseAdmin();
+        const { data: credit, error: creditError } = await adminClient
+          .from('credit_purchase_intents')
+          .select('status, amount_cents, currency, paid_at, expires_at')
+          .eq('provider_reference', reference)
+          .eq('user_id', user.id)
+          .maybeSingle();
+        if (creditError) throw creditError;
+        if (credit) {
+          return reply.send({
+            ok: true,
+            requestId,
+            kind: 'credit_purchase',
+            reference,
+            status: credit.status,
+            amountCents: Number(credit.amount_cents),
+            currency: credit.currency,
+            paidAt: credit.paid_at ?? undefined,
+            expiresAt: credit.expires_at ?? undefined,
+            checkoutAvailable: false,
+          });
+        }
+
+        const { data: sub, error: subError } = await adminClient
+          .from('subscription_checkout_intents')
+          .select('status, amount_cents, currency, paid_at, expires_at')
+          .eq('provider_reference', reference)
+          .eq('user_id', user.id)
+          .maybeSingle();
+        if (subError) throw subError;
+        if (sub) {
+          return reply.send({
+            ok: true,
+            requestId,
+            kind: 'subscription',
+            reference,
+            status: sub.status,
+            amountCents: Number(sub.amount_cents),
+            currency: sub.currency,
+            paidAt: sub.paid_at ?? undefined,
+            expiresAt: sub.expires_at ?? undefined,
+            checkoutAvailable: false,
+          });
+        }
+
+        return reply.status(404).send({ ok: false, requestId, error: { code: 'NOT_FOUND', message: 'No payment with that reference was found for this account.', status: 404 } });
+      } catch (err) {
+        request.log.error({ requestId, err }, 'payment status error');
+        return reply.status(500).send({ ok: false, requestId, error: { code: 'PAYMENT_STATUS_ERROR', message: 'Unable to fetch payment status.', status: 500 } });
       }
     }
   );

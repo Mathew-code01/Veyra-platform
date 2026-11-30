@@ -1,4 +1,8 @@
 import { getSupabaseAdmin } from '../../integrations/supabase/client.js';
+import {
+  PricingConfigurationError,
+  validateSubscriptionOfferSet,
+} from './pricing-catalogue.js';
 
 /**
  * Country-aware pricing service.
@@ -45,7 +49,7 @@ export interface CountryPlanPricing {
     description?: string;
     currency: string;
     amountCents: number;
-    billingInterval: 'monthly' | 'yearly';
+    billingInterval: 'weekly' | 'monthly' | 'yearly';
     isAvailable: boolean;
   }>;
 }
@@ -190,7 +194,7 @@ export async function getPlanPricingByCountry(
     priceMap.set(p.plan_id, entries);
   });
 
-  let planList = (plans ?? []).flatMap((p) => {
+  const planList = (plans ?? []).flatMap((p) => {
     return (priceMap.get(p.id) ?? [])
       .filter((price) => price.is_active && price.price_cents > 0)
       .map((price) => ({
@@ -200,26 +204,34 @@ export async function getPlanPricingByCountry(
         description: p.description ?? undefined,
         currency: price.currency,
         amountCents: price.price_cents,
-        billingInterval: price.billing_interval as 'monthly' | 'yearly',
+        billingInterval: price.billing_interval as 'weekly' | 'monthly' | 'yearly',
         isAvailable: true,
       }));
   });
 
-  // If no published cloud plan is present in the database (e.g. pending migration 0014),
-  // provide the authoritative reference commercial offer (US$29.99/month Cloud AI).
-  if (planList.length === 0) {
-    planList = [
-      {
-        planId: '47f925de-71f1-4b8f-84b8-0f53f823b629',
-        planName: 'VEYRA Cloud AI',
-        planFamily: 'cloud',
-        description: 'Monthly access to VEYRA-managed Cloud AI. Local AI and BYOK remain separate usage methods.',
-        currency: 'USD',
-        amountCents: 2999,
-        billingInterval: 'monthly',
-        isAvailable: true,
-      },
-    ];
+  // No configured offer means no offer. Never synthesize a commercial price in code.
+
+  // Enforce the server-authoritative commercial relationships per plan and
+  // currency before any offer is exposed. An invalid configuration yields no
+  // catalogue rather than a partial price list.
+  const offerGroups = new Map<string, Array<{ interval: 'weekly' | 'monthly' | 'yearly'; amountCents: number; currency: string; isActive: boolean }>>();
+  for (const offer of planList) {
+    const key = `${offer.planId}:${offer.currency}`;
+    const list = offerGroups.get(key) ?? [];
+    list.push({
+      interval: offer.billingInterval,
+      amountCents: offer.amountCents,
+      currency: offer.currency,
+      isActive: offer.isAvailable,
+    });
+    offerGroups.set(key, list);
+  }
+  for (const [key, offers] of offerGroups) {
+    const currencyForGroup = key.slice(key.lastIndexOf(':') + 1);
+    const validation = validateSubscriptionOfferSet(offers, { currency: currencyForGroup });
+    if (!validation.ok) {
+      throw new PricingConfigurationError(validation.code, validation.message);
+    }
   }
 
   const result: CountryPlanPricing = {

@@ -226,6 +226,35 @@ export async function grantCreditsAtomic(
 }
 
 /**
+ * Reverse a verified one-time credit purchase. Full refund only; rejects when
+ * the customer no longer has enough balance to reverse without going negative.
+ */
+export async function refundCreditPurchaseAtomic(
+  adminClient: ReturnType<typeof getSupabaseAdmin>,
+  providerReference: string,
+  options: { idempotencyKey?: string; description?: string } = {},
+): Promise<CreditResult> {
+  const rows = await callAtomicRpc(adminClient, 'refund_credit_purchase_atomic', {
+    p_provider_reference: providerReference,
+    p_idempotency_key: options.idempotencyKey ?? null,
+    p_description: options.description ?? null,
+  });
+
+  if (!rows) {
+    return { ok: false, balanceCents: 0, transactionId: '', error: 'REFUND_RPC_UNAVAILABLE' };
+  }
+
+  const row = rows[0];
+  const ok = row?.ok === true;
+  return {
+    ok,
+    balanceCents: Number(row?.balance_cents ?? 0),
+    transactionId: '',
+    error: typeof row?.error_code === 'string' ? row.error_code : undefined,
+  };
+}
+
+/**
  * Apply plan allowance credits to a user's account. Server-side only.
  * Called when a subscription becomes active.
  */
