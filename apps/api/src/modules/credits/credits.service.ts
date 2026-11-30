@@ -9,7 +9,50 @@ import { getSupabaseAdmin } from '../../integrations/supabase/client.js';
  *   * Idempotency keys prevent double spending
  *   * Reservations can be released after failed requests
  *   * No client-controlled balance updates -- all mutations are server-side
+ *
+ * When migration 0018 is applied, mutations run through atomic SQL functions
+ * (`grant_credits_atomic`, `reserve_credits_atomic`, ...) that lock the credit
+ * account row. Until then the legacy read-then-write path is used, so the API
+ * keeps working against an older database without pretending the write is
+ * atomic.
  */
+
+type RpcError = { code?: string; message?: string } | null;
+
+function isMissingRpcFunction(error: RpcError): boolean {
+  if (!error) return false;
+  return (
+    error.code === 'PGRST202' ||
+    error.code === '42883' ||
+    /could not find the function|function .* does not exist/i.test(error.message ?? '')
+  );
+}
+
+/**
+ * Call an atomic ledger function when the database exposes it. Returns null
+ * when the client cannot call RPC or the function is not installed yet so the
+ * caller can use the legacy path.
+ */
+async function callAtomicRpc(
+  adminClient: ReturnType<typeof getSupabaseAdmin>,
+  fn: string,
+  args: Record<string, unknown>,
+): Promise<Array<Record<string, unknown>> | null> {
+  const rpc = (adminClient as unknown as {
+    rpc?: (name: string, params: Record<string, unknown>) => Promise<{ data: unknown; error: RpcError }>;
+  }).rpc;
+  if (typeof rpc !== 'function') return null;
+
+  const { data, error } = await rpc.call(adminClient, fn, args);
+  if (error) {
+    if (isMissingRpcFunction(error)) return null;
+    throw error;
+  }
+  if (Array.isArray(data)) return data as Array<Record<string, unknown>>;
+  if (data && typeof data === 'object') return [data as Record<string, unknown>];
+  return [];
+}
+
 
 export type CreditTransactionType =
   | 'grant'
@@ -142,6 +185,47 @@ export async function grantCredits(
 }
 
 /**
+ * Grant credits using the atomic SQL function when available. This is the
+ * preferred path for payment fulfillment because it locks the account row and
+ * deduplicates on the idempotency key in one transaction.
+ */
+export async function grantCreditsAtomic(
+  adminClient: ReturnType<typeof getSupabaseAdmin>,
+  userId: string,
+  amountCents: number,
+  options: {
+    idempotencyKey?: string;
+    referenceType?: string;
+    referenceId?: string;
+    description?: string;
+  } = {},
+): Promise<CreditResult> {
+  if (!Number.isSafeInteger(amountCents) || amountCents <= 0) {
+    return { ok: false, balanceCents: 0, transactionId: '', error: 'Amount must be positive' };
+  }
+
+  const rows = await callAtomicRpc(adminClient, 'grant_credits_atomic', {
+    p_user_id: userId,
+    p_amount_cents: amountCents,
+    p_idempotency_key: options.idempotencyKey ?? null,
+    p_reference_type: options.referenceType ?? null,
+    p_reference_id: options.referenceId ?? null,
+    p_description: options.description ?? null,
+  });
+
+  if (rows) {
+    const row = rows[0];
+    const balance = Number(row?.balance_cents ?? 0);
+    return { ok: true, balanceCents: balance, transactionId: '' };
+  }
+
+  return grantCredits(adminClient, userId, amountCents, {
+    idempotencyKey: options.idempotencyKey,
+    description: options.description,
+  });
+}
+
+/**
  * Apply plan allowance credits to a user's account. Server-side only.
  * Called when a subscription becomes active.
  */
@@ -217,6 +301,34 @@ export async function reserveCredits(
   }
   if (amountCents <= 0) {
     return { ok: false, reservationId: '', balanceCents: 0, error: 'Amount must be positive' };
+  }
+
+  const atomicRows = await callAtomicRpc(adminClient, 'reserve_credits_atomic', {
+    p_user_id: userId,
+    p_amount_cents: amountCents,
+    p_idempotency_key: options.idempotencyKey,
+    p_reference_type: options.referenceType ?? null,
+    p_reference_id: options.referenceId ?? null,
+    p_expires_in_seconds: options.expiresInSeconds ?? 300,
+    p_description: options.description ?? null,
+  });
+
+  if (atomicRows) {
+    const row = atomicRows[0];
+    const errorCode = typeof row?.error_code === 'string' ? row.error_code : null;
+    if (errorCode) {
+      return {
+        ok: false,
+        reservationId: '',
+        balanceCents: Number(row?.balance_cents ?? 0),
+        error: errorCode === 'INSUFFICIENT_CREDITS' ? 'Insufficient credits' : errorCode,
+      };
+    }
+    return {
+      ok: true,
+      reservationId: String(row?.reservation_id ?? ''),
+      balanceCents: Number(row?.balance_cents ?? 0),
+    };
   }
 
   const creditAccountId = await ensureCreditAccount(adminClient, userId);
@@ -320,11 +432,24 @@ export async function reserveCredits(
 export async function settleReservation(
   adminClient: ReturnType<typeof getSupabaseAdmin>,
   reservationId: string,
+  userId: string,
 ): Promise<{ ok: boolean; error?: string }> {
+  const atomicRows = await callAtomicRpc(adminClient, 'settle_reservation_atomic', {
+    p_reservation_id: reservationId,
+    p_user_id: userId,
+  });
+  if (atomicRows) {
+    const row = atomicRows[0];
+    if (row?.ok === true) return { ok: true };
+    const code = typeof row?.error_code === 'string' ? row.error_code : 'SETTLEMENT_FAILED';
+    return { ok: false, error: code === 'RESERVATION_NOT_FOUND' ? 'Reservation not found' : code };
+  }
+
   const { data: reservation, error: resError } = await adminClient
     .from('usage_reservations')
     .select('*')
     .eq('id', reservationId)
+    .eq('user_id', userId)
     .single();
 
   if (resError || !reservation) {
@@ -369,11 +494,24 @@ export async function settleReservation(
 export async function releaseReservation(
   adminClient: ReturnType<typeof getSupabaseAdmin>,
   reservationId: string,
+  userId: string,
 ): Promise<{ ok: boolean; error?: string }> {
+  const atomicRows = await callAtomicRpc(adminClient, 'release_reservation_atomic', {
+    p_reservation_id: reservationId,
+    p_user_id: userId,
+  });
+  if (atomicRows) {
+    const row = atomicRows[0];
+    if (row?.ok === true) return { ok: true };
+    const code = typeof row?.error_code === 'string' ? row.error_code : 'RELEASE_FAILED';
+    return { ok: false, error: code === 'RESERVATION_NOT_FOUND' ? 'Reservation not found' : code };
+  }
+
   const { data: reservation, error: resError } = await adminClient
     .from('usage_reservations')
     .select('*')
     .eq('id', reservationId)
+    .eq('user_id', userId)
     .single();
 
   if (resError || !reservation) {

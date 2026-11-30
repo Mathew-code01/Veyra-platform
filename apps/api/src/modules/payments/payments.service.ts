@@ -1,6 +1,31 @@
 import { getSupabaseAdmin, getSupabaseUser } from '../../integrations/supabase/client.js';
 import { getEnv } from '../../config/env.js';
 import { createPaymentProvider } from './payment-provider.js';
+import { grantCreditsAtomic } from '../credits/credits.service.js';
+import type { CreditQuote } from '../pricing/pricing-catalogue.js';
+
+/**
+ * Restrict post-checkout redirects to configured VEYRA origins. A checkout URL
+ * is user-visible and can leak tokens if the Platform accepts an arbitrary
+ * destination from the browser.
+ */
+function assertTrustedRedirect(url: string, label: string): void {
+  const allowed = (getEnv().CHECKOUT_REDIRECT_ORIGINS ?? '')
+    .split(',')
+    .map((origin) => origin.trim())
+    .filter(Boolean);
+  if (allowed.length === 0) return;
+
+  let origin: string;
+  try {
+    origin = new URL(url).origin;
+  } catch {
+    throw new Error(`${label} must be an absolute URL.`);
+  }
+  if (!allowed.includes(origin)) {
+    throw new Error(`${label} origin is not an allowed VEYRA origin.`);
+  }
+}
 
 export function getPaymentProviderConfig() {
   const env = getEnv();
@@ -30,7 +55,7 @@ export async function createCheckoutSession(
   userId: string,
   userEmail: string,
   planId: string,
-  billingInterval: 'monthly' | 'yearly',
+  billingInterval: 'weekly' | 'monthly' | 'yearly',
   currency: string,
   successUrl: string,
   cancelUrl: string,
@@ -39,6 +64,8 @@ export async function createCheckoutSession(
   if (env.PAYMENTS_MODE !== 'test' || env.PAYMENTS_LIVE_ENABLED !== 'false') {
     throw new Error('Checkout is restricted to test mode until production payments are explicitly approved.');
   }
+  assertTrustedRedirect(successUrl, 'Success URL');
+  assertTrustedRedirect(cancelUrl, 'Cancel URL');
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(userEmail)) throw new Error('A verified account email is required for checkout.');
 
   const normalizedCurrency = currency.toUpperCase();
@@ -126,6 +153,95 @@ export async function createCheckoutSession(
 }
 
 /**
+ * Create a one-time Paystack checkout for a credit package.
+ *
+ * The quote must come from quoteCreditPurchaseFromDb; this function never
+ * trusts a client-supplied amount. The intent stores an immutable snapshot of
+ * the price book version, quantity and unit price so fulfillment can verify the
+ * payment against the exact offer that was shown.
+ */
+export async function createCreditCheckoutSession(
+  adminClient: ReturnType<typeof getSupabaseAdmin>,
+  userId: string,
+  userEmail: string,
+  quote: CreditQuote,
+  successUrl: string,
+  cancelUrl: string,
+) {
+  const env = getEnv();
+  if (env.PAYMENTS_MODE !== 'test' || env.PAYMENTS_LIVE_ENABLED !== 'false') {
+    throw new Error('Checkout is restricted to test mode until production payments are explicitly approved.');
+  }
+  assertTrustedRedirect(successUrl, 'Success URL');
+  assertTrustedRedirect(cancelUrl, 'Cancel URL');
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(userEmail)) {
+    throw new Error('A verified account email is required for checkout.');
+  }
+  const currency = quote.currency.toUpperCase();
+  if (!/^[A-Z]{3}$/.test(currency)) throw new Error('Unsupported billing currency.');
+  if (!Number.isSafeInteger(quote.totalCents) || quote.totalCents <= 0) {
+    throw new Error('The credit quote total must be a positive integer in minor units.');
+  }
+  if (!Number.isSafeInteger(quote.quantity) || quote.quantity <= 0) {
+    throw new Error('The credit quote quantity must be a positive integer.');
+  }
+
+  const { providerName, config } = getPaymentProviderConfig();
+  const provider = createPaymentProvider(providerName, config);
+
+  const { data: customer, error: customerError } = await adminClient
+    .from('payment_customers')
+    .select('provider_customer_id')
+    .eq('user_id', userId)
+    .maybeSingle();
+  if (customerError) throw customerError;
+
+  let providerCustomerId: string;
+  if (!customer) {
+    const created = await provider.createCustomer(userEmail, { userId });
+    providerCustomerId = created.customerId;
+    const { error: customerInsertError } = await adminClient
+      .from('payment_customers')
+      .insert({ user_id: userId, provider_customer_id: providerCustomerId, provider: providerName });
+    if (customerInsertError) throw customerInsertError;
+  } else {
+    providerCustomerId = customer.provider_customer_id;
+  }
+
+  const { checkoutUrl, sessionId } = await provider.createCheckoutSession({
+    customerId: providerCustomerId,
+    customerEmail: userEmail,
+    priceId: `${quote.totalCents}:${currency}`,
+    successUrl,
+    cancelUrl,
+    metadata: {
+      userId,
+      kind: 'credit_purchase',
+      priceBookId: quote.priceBookId,
+      pricingVersion: String(quote.pricingVersion),
+      creditQuantity: String(quote.quantity),
+    },
+  });
+
+  const { error: intentError } = await adminClient.from('credit_purchase_intents').insert({
+    user_id: userId,
+    amount_cents: quote.totalCents,
+    currency,
+    provider: providerName,
+    provider_reference: sessionId,
+    status: 'pending',
+    price_book_id: quote.priceBookId,
+    pricing_version: quote.pricingVersion,
+    credit_quantity: quote.quantity,
+    unit_price_cents: quote.unitPriceCents,
+    credits_granted_cents: quote.quantity,
+  });
+  if (intentError) throw intentError;
+
+  return { checkoutUrl, sessionId, quote };
+}
+
+/**
  * Process a webhook event from the payment provider.
  * Events are persisted for idempotency and duplicate protection.
  * Subscription state transitions are driven by verified webhook events only.
@@ -150,31 +266,44 @@ export async function processWebhookEvent(
   }
 
   // Check idempotency - skip already processed events
-  const { data: existing } = await adminClient
+  const { data: existing, error: existingError } = await adminClient
     .from('webhook_events')
     .select('id, processed')
     .eq('provider', provider)
     .eq('event_id', eventId)
     .single();
 
+  if (existingError && existingError.code !== 'PGRST116') throw existingError;
+
   if (existing?.processed) {
     return { processed: false, reason: 'Duplicate event already processed' };
   }
 
-  // Persist webhook event
-  const { data: webhookEvent, error: insertError } = await adminClient
-    .from('webhook_events')
-    .insert({
-      provider,
-      event_id: eventId,
-      event_type: eventType,
-      payload: payload as any,
-      processed: false,
-    })
-    .select()
-    .single();
-
-  if (insertError) throw insertError;
+  // Persist the event once. A retry after a failed handler reuses the existing
+  // unprocessed row instead of violating the provider/event_id uniqueness.
+  let webhookEventId: string;
+  if (existing?.id) {
+    webhookEventId = existing.id;
+    const { error: retryUpdateError } = await adminClient
+      .from('webhook_events')
+      .update({ event_type: eventType, payload: payload as any })
+      .eq('id', webhookEventId);
+    if (retryUpdateError) throw retryUpdateError;
+  } else {
+    const { data: webhookEvent, error: insertError } = await adminClient
+      .from('webhook_events')
+      .insert({
+        provider,
+        event_id: eventId,
+        event_type: eventType,
+        payload: payload as any,
+        processed: false,
+      })
+      .select('id')
+      .single();
+    if (insertError) throw insertError;
+    webhookEventId = webhookEvent.id;
+  }
 
   // Process the event based on type
   switch (eventType) {
@@ -202,7 +331,7 @@ export async function processWebhookEvent(
   await adminClient
     .from('webhook_events')
     .update({ processed: true, processed_at: new Date().toISOString() })
-    .eq('id', webhookEvent.id);
+    .eq('id', webhookEventId);
 
   return { processed: true, eventId };
 }
@@ -222,7 +351,16 @@ async function handleChargeSuccess(
     .select('id, user_id, plan_id, billing_interval, amount_cents, currency, provider, status, expires_at')
     .eq('provider_reference', reference)
     .single();
-  if (intentError || !intent || intent.status !== 'pending' || new Date(intent.expires_at).getTime() <= Date.now()) return;
+  if (intentError && intentError.code !== 'PGRST116') throw intentError;
+
+  if (!intent) {
+    // Not a subscription checkout: a one-time credit purchase may own this
+    // reference. Fulfillment is still driven by a verified transaction.
+    await handleCreditPurchaseCharge(adminClient, paymentProvider, provider, dataObj, reference);
+    return;
+  }
+
+  if (intent.status !== 'pending' || new Date(intent.expires_at).getTime() <= Date.now()) return;
 
   const amount = Number(dataObj.amount);
   const currency = typeof dataObj.currency === 'string' ? dataObj.currency.toUpperCase() : '';
@@ -248,7 +386,8 @@ async function handleChargeSuccess(
   const periodStart = paidAt && Number.isFinite(new Date(paidAt).getTime()) ? new Date(paidAt) : new Date();
   const periodEnd = new Date(periodStart);
   if (intent.billing_interval === 'yearly') periodEnd.setUTCFullYear(periodEnd.getUTCFullYear() + 1);
-  else periodEnd.setUTCMonth(periodEnd.getUTCMonth() + 1);
+  else if (intent.billing_interval === 'monthly') periodEnd.setUTCMonth(periodEnd.getUTCMonth() + 1);
+  else periodEnd.setUTCDate(periodEnd.getUTCDate() + 7);
 
   const { data: currentSubscription, error: currentError } = await adminClient
     .from('subscriptions')
@@ -306,6 +445,85 @@ async function handleChargeSuccess(
     .eq('id', intent.id)
     .eq('status', 'pending');
   if (intentUpdateError) throw intentUpdateError;
+}
+
+/**
+ * Fulfill a verified one-time credit purchase.
+ *
+ * Order of operations is deliberate:
+ *   1. locate the intent by provider reference;
+ *   2. compare the webhook amount/currency with the stored quote;
+ *   3. re-verify the transaction with Paystack;
+ *   4. grant credits with an idempotency key derived from the intent id.
+ *
+ * Replaying the webhook can never double-grant because the ledger grant is
+ * idempotent and the intent transition is conditional on `status = 'pending'`.
+ */
+async function handleCreditPurchaseCharge(
+  adminClient: ReturnType<typeof getSupabaseAdmin>,
+  paymentProvider: ReturnType<typeof createPaymentProvider>,
+  provider: string,
+  dataObj: any,
+  reference: string,
+) {
+  const { data: intent, error: intentError } = await adminClient
+    .from('credit_purchase_intents')
+    .select('id, user_id, amount_cents, currency, provider, status, expires_at, credit_quantity, credits_granted_cents')
+    .eq('provider_reference', reference)
+    .maybeSingle();
+  if (intentError) throw intentError;
+  if (!intent) {
+    // Unknown reference: acknowledge without creating a balance.
+    return;
+  }
+  if (intent.status === 'paid') return;
+  if (intent.status !== 'pending') return;
+  if (new Date(intent.expires_at).getTime() <= Date.now()) {
+    throw new Error('Credit checkout intent has expired');
+  }
+
+  const amount = Number(dataObj.amount);
+  const currency = typeof dataObj.currency === 'string' ? dataObj.currency.toUpperCase() : '';
+  if (amount !== Number(intent.amount_cents) || currency !== intent.currency || intent.provider !== provider) {
+    throw new Error('Payment amount or currency does not match the credit quote');
+  }
+
+  let paidAt = new Date().toISOString();
+  if (provider === 'paystack') {
+    if (!paymentProvider.verifyTransaction) throw new Error('Payment verification is unavailable');
+    const verified = await paymentProvider.verifyTransaction(reference);
+    if (
+      verified.status !== 'success' ||
+      verified.reference !== reference ||
+      verified.amount !== Number(intent.amount_cents) ||
+      verified.currency.toUpperCase() !== intent.currency
+    ) {
+      throw new Error('Payment provider verification did not confirm this credit purchase');
+    }
+    if (verified.paidAt && Number.isFinite(Date.parse(verified.paidAt))) paidAt = verified.paidAt;
+  }
+
+  const quantity = Number(intent.credit_quantity ?? intent.credits_granted_cents ?? 0);
+  if (!Number.isSafeInteger(quantity) || quantity <= 0) {
+    throw new Error('Credit intent is missing its granted quantity');
+  }
+
+  const granted = await grantCreditsAtomic(adminClient, intent.user_id, quantity, {
+    idempotencyKey: `credit_purchase:${intent.id}`,
+    referenceType: 'credit_purchase',
+    referenceId: intent.id,
+    description: `Credit purchase ${reference}`,
+  });
+  if (!granted.ok) {
+    throw new Error(granted.error ?? 'Credit grant failed');
+  }
+
+  const { error: updateError } = await adminClient
+    .from('credit_purchase_intents')
+    .update({ status: 'paid', paid_at: paidAt })
+    .eq('id', intent.id)
+    .eq('status', 'pending');
+  if (updateError) throw updateError;
 }
 
 async function handleSubscriptionUpdated(

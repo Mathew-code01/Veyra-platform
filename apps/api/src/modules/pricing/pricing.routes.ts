@@ -3,10 +3,16 @@ import { getSupabaseAdmin } from '../../integrations/supabase/client.js';
 import {
   getSupportedCountryCurrencies,
   getCurrenciesForCountry,
+  getCurrencyConfig,
   detectCountry,
   getPlanPricingByCountry,
   getLastKnownGoodPlanPricing,
 } from './country-pricing.service.js';
+import {
+  getCreditCatalogue,
+  getLastKnownGoodCreditCatalogue,
+  quoteCreditPurchaseFromDb,
+} from './credit-pricing.service.js';
 import { authenticateUser } from '../auth/auth.service.js';
 
 const pricingPlugin: FastifyPluginAsync = async (fastify) => {
@@ -110,6 +116,155 @@ const pricingPlugin: FastifyPluginAsync = async (fastify) => {
           error: {
             code: 'PRICING_ERROR',
             message: err instanceof Error ? err.message : 'Pricing lookup failed.',
+            status: 500,
+          },
+        });
+      }
+    }
+  );
+
+  // --- Get the active credit catalogue for a region-currency ---
+  fastify.get(
+    '/credits',
+    async (request, reply) => {
+      const requestId = request.id ?? 'unknown';
+      const { country, currency } = request.query as { country?: string; currency?: string };
+
+      if (!country || !currency) {
+        return reply.status(400).send({
+          ok: false,
+          requestId,
+          error: {
+            code: 'VALIDATION_ERROR',
+            message: 'country and currency query parameters are required.',
+            status: 400,
+          },
+        });
+      }
+
+      const normalizedCountry = country.toUpperCase();
+      const normalizedCurrency = currency.toUpperCase();
+      if (!getCurrencyConfig(normalizedCountry, normalizedCurrency)) {
+        return reply.status(400).send({
+          ok: false,
+          requestId,
+          error: {
+            code: 'UNSUPPORTED_REGION',
+            message: 'That country and currency combination is not supported.',
+            status: 400,
+          },
+        });
+      }
+
+      try {
+        const adminClient = getSupabaseAdmin();
+        const result = await getCreditCatalogue(adminClient, normalizedCountry, normalizedCurrency);
+        return reply.send({
+          ok: true,
+          requestId,
+          source: 'live',
+          retrievedAt: result.retrievedAt,
+          checkoutAvailable: result.checkoutAvailable,
+          region: normalizedCountry,
+          currency: normalizedCurrency,
+          priceBook: result.priceBook,
+          reason: result.reason,
+        });
+      } catch (err) {
+        const cached = getLastKnownGoodCreditCatalogue(normalizedCountry, normalizedCurrency);
+        if (cached) {
+          request.log.warn(
+            { requestId, country: normalizedCountry, currency: normalizedCurrency },
+            'serving last-known-good credit catalogue for display; checkout remains disabled',
+          );
+          return reply.send({
+            ok: true,
+            requestId,
+            source: 'cache',
+            retrievedAt: cached.retrievedAt,
+            checkoutAvailable: false,
+            region: normalizedCountry,
+            currency: normalizedCurrency,
+            priceBook: cached,
+          });
+        }
+        request.log.error({ requestId, err }, 'credit catalogue error');
+        return reply.status(500).send({
+          ok: false,
+          requestId,
+          error: {
+            code: 'CREDIT_PRICING_ERROR',
+            message: err instanceof Error ? err.message : 'Credit pricing lookup failed.',
+            status: 500,
+          },
+        });
+      }
+    }
+  );
+
+  // --- Quote a credit quantity (server-authoritative) ---
+  fastify.post(
+    '/credits/quote',
+    async (request, reply) => {
+      const requestId = request.id ?? 'unknown';
+      const body = request.body as { country?: unknown; currency?: unknown; quantity?: unknown } | null;
+      const country = typeof body?.country === 'string' ? body.country.toUpperCase() : '';
+      const currency = typeof body?.currency === 'string' ? body.currency.toUpperCase() : '';
+      const quantity = typeof body?.quantity === 'number' ? body.quantity : NaN;
+
+      if (!country || !currency || !Number.isSafeInteger(quantity) || quantity <= 0) {
+        return reply.status(400).send({
+          ok: false,
+          requestId,
+          error: {
+            code: 'VALIDATION_ERROR',
+            message: 'country, currency and a positive integer quantity are required.',
+            status: 400,
+          },
+        });
+      }
+      if (!getCurrencyConfig(country, currency)) {
+        return reply.status(400).send({
+          ok: false,
+          requestId,
+          error: {
+            code: 'UNSUPPORTED_REGION',
+            message: 'That country and currency combination is not supported.',
+            status: 400,
+          },
+        });
+      }
+
+      try {
+        const adminClient = getSupabaseAdmin();
+        const result = await quoteCreditPurchaseFromDb(adminClient, country, currency, quantity);
+        if (!result.ok) {
+          const status = result.code === 'UNSUPPORTED_CREDIT_QUANTITY' || result.code === 'INVALID_CREDIT_QUANTITY'
+            ? 400
+            : 503;
+          return reply.status(status).send({
+            ok: false,
+            requestId,
+            error: { code: result.code, message: result.message, status },
+          });
+        }
+        return reply.send({
+          ok: true,
+          requestId,
+          source: 'live',
+          checkoutAvailable: true,
+          region: country,
+          currency,
+          quote: result.quote,
+        });
+      } catch (err) {
+        request.log.error({ requestId, err }, 'credit quote error');
+        return reply.status(500).send({
+          ok: false,
+          requestId,
+          error: {
+            code: 'CREDIT_QUOTE_ERROR',
+            message: 'Credit quote could not be computed.',
             status: 500,
           },
         });

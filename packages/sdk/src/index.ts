@@ -40,6 +40,7 @@ export const API_PATHS: {
   subscriptionsReactivate: string;
   paymentsCheckout: string;
   creditsBalance: string;
+  creditsPurchase: string;
   creditsReserve: string;
   creditsSettle: string;
   creditsRelease: string;
@@ -66,6 +67,8 @@ export const API_PATHS: {
   pricingCountryCurrencies: (country: string) => string;
   pricingPlans: string;
   pricingDetect: string;
+  pricingCredits: string;
+  pricingCreditQuote: string;
   exchangeRateLatest: string;
   exchangeRate: string;
   exchangeConvert: string;
@@ -100,6 +103,7 @@ export const API_PATHS: {
   subscriptionsReactivate: '/api/v1/subscriptions/reactivate',
   paymentsCheckout: '/api/v1/payments/checkout',
   creditsBalance: '/api/v1/credits/balance',
+  creditsPurchase: '/api/v1/credits/purchase',
   creditsReserve: '/api/v1/credits/reserve',
   creditsSettle: '/api/v1/credits/settle',
   creditsRelease: '/api/v1/credits/release',
@@ -126,6 +130,8 @@ export const API_PATHS: {
   pricingCountryCurrencies: (country: string) => '/api/v1/pricing/countries/' + country + '/currencies',
   pricingPlans: '/api/v1/pricing/plans',
   pricingDetect: '/api/v1/pricing/detect',
+  pricingCredits: '/api/v1/pricing/credits',
+  pricingCreditQuote: '/api/v1/pricing/credits/quote',
   exchangeRateLatest: '/api/v1/exchange/latest',
   exchangeRate: '/api/v1/exchange/rate',
   exchangeConvert: '/api/v1/exchange/convert',
@@ -492,7 +498,7 @@ export class VeyraClient {
         name: string;
         family: 'local' | 'hybrid' | 'cloud';
         description: string | undefined;
-        billingInterval: 'monthly' | 'yearly';
+        billingInterval: 'weekly' | 'monthly' | 'yearly';
         priceCents: number;
         currency: string;
         features: Record<string, boolean>;
@@ -513,7 +519,7 @@ export class VeyraClient {
         name: string;
         family: 'local' | 'hybrid' | 'cloud';
         description: string | undefined;
-        billingInterval: 'monthly' | 'yearly';
+        billingInterval: 'weekly' | 'monthly' | 'yearly';
         priceCents: number;
         currency: string;
         features: Record<string, boolean>;
@@ -532,7 +538,7 @@ export class VeyraClient {
       subscription: {
         id: string;
         planId: string;
-        billingInterval: 'monthly' | 'yearly';
+        billingInterval: 'weekly' | 'monthly' | 'yearly';
         status: string;
         currentPeriodStart: string;
         currentPeriodEnd: string;
@@ -548,7 +554,7 @@ export class VeyraClient {
 
   async createSubscription(body: {
     planId: string;
-    billingInterval: 'monthly' | 'yearly';
+    billingInterval: 'weekly' | 'monthly' | 'yearly';
     paymentMethodId?: string;
   }) {
     return this.request<{
@@ -557,7 +563,7 @@ export class VeyraClient {
       subscription: {
         id: string;
         planId: string;
-        billingInterval: 'monthly' | 'yearly';
+        billingInterval: 'weekly' | 'monthly' | 'yearly';
         status: string;
         currentPeriodStart: string;
         currentPeriodEnd: string;
@@ -598,7 +604,7 @@ export class VeyraClient {
 
   async createCheckoutSession(body: {
     planId: string;
-    billingInterval: 'monthly' | 'yearly';
+    billingInterval: 'weekly' | 'monthly' | 'yearly';
     successUrl: string;
     cancelUrl: string;
   }) {
@@ -995,10 +1001,101 @@ export class VeyraClient {
         description?: string;
         currency: string;
         amountCents: number;
-        billingInterval: 'monthly' | 'yearly';
+        billingInterval: 'weekly' | 'monthly' | 'yearly';
         isAvailable: boolean;
       }>;
     }>('GET', `${API_PATHS.pricingPlans}?country=${encodeURIComponent(country)}&currency=${encodeURIComponent(currency)}`, undefined, { auth: false });
+  }
+
+  async getCreditPricing(region: string, currency: string) {
+    return this.request<{
+      ok: boolean;
+      requestId: string;
+      source: 'live' | 'cache';
+      retrievedAt: string;
+      checkoutAvailable: boolean;
+      region: string;
+      currency: string;
+      priceBook: {
+        priceBookId: string;
+        version: number;
+        currency: string;
+        region: string;
+        baseUnitPriceCents: number;
+        minQuantity: number;
+        maxQuantity: number;
+        quantityStep: number;
+        tiers: Array<{
+          minQuantity: number;
+          maxQuantity: number | null;
+          unitPriceCents: number;
+          discountBps: number;
+          label?: string;
+        }>;
+        presets: Array<{
+          quantity: number;
+          label?: string;
+          isFeatured: boolean;
+          totalCents: number;
+          unitPriceCents: number;
+          discountBps: number;
+          savingsCents: number;
+        }>;
+      } | null;
+      reason?: string;
+    }>('GET', `${API_PATHS.pricingCredits}?country=${encodeURIComponent(region)}&currency=${encodeURIComponent(currency)}`, undefined, { auth: false, idempotent: true });
+  }
+
+  async quoteCreditPurchase(body: { country: string; currency: string; quantity: number }) {
+    return this.request<{
+      ok: boolean;
+      requestId: string;
+      source: 'live' | 'cache';
+      checkoutAvailable: boolean;
+      region: string;
+      currency: string;
+      quote: {
+        priceBookId: string;
+        pricingVersion: number;
+        currency: string;
+        region: string;
+        quantity: number;
+        baseUnitPriceCents: number;
+        unitPriceCents: number;
+        totalCents: number;
+        savingsCents: number;
+        discountBps: number;
+        tier: { minQuantity: number; maxQuantity: number | null; label?: string };
+      };
+    }>('POST', API_PATHS.pricingCreditQuote, body, { auth: false });
+  }
+
+  async purchaseCredits(body: {
+    quantity: number;
+    currency: string;
+    country?: string;
+    successUrl: string;
+    cancelUrl: string;
+  }) {
+    return this.request<{
+      ok: boolean;
+      requestId: string;
+      checkoutUrl: string;
+      checkoutSessionId: string;
+      quote: {
+        priceBookId: string;
+        pricingVersion: number;
+        currency: string;
+        region: string;
+        quantity: number;
+        baseUnitPriceCents: number;
+        unitPriceCents: number;
+        totalCents: number;
+        savingsCents: number;
+        discountBps: number;
+        tier: { minQuantity: number; maxQuantity: number | null; label?: string };
+      };
+    }>('POST', API_PATHS.creditsPurchase, body);
   }
 
   async listExchangeRates(baseCurrency = 'USD') {

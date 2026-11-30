@@ -356,7 +356,7 @@ export const PlanResponseSchema = z.object({
     name: z.string(),
     family: z.enum(['local', 'hybrid', 'cloud']),
     description: z.string().optional(),
-    billingInterval: z.enum(['monthly', 'yearly']),
+    billingInterval: z.enum(['weekly', 'monthly', 'yearly']),
     priceCents: z.number().int().nonnegative(),
     currency: z.string().length(3),
     features: z.record(z.string(), z.boolean()),
@@ -387,7 +387,7 @@ export const SubscriptionResponseSchema = z.object({
     id: z.string(),
     planId: z.string(),
     planName: z.string(),
-    billingInterval: z.enum(['monthly', 'yearly']),
+    billingInterval: z.enum(['weekly', 'monthly', 'yearly']),
     status: z.enum([
       'inactive',
       'trialing',
@@ -414,7 +414,7 @@ export type SubscriptionResponse = z.infer<typeof SubscriptionResponseSchema>;
 
 export const CreateSubscriptionRequestSchema = z.object({
   planId: z.string().uuid(),
-  billingInterval: z.enum(['monthly', 'yearly']),
+  billingInterval: z.enum(['weekly', 'monthly', 'yearly']),
   paymentMethodId: z.string().optional(), // mock/test only
 });
 
@@ -431,7 +431,7 @@ export type CancelSubscriptionRequest = z.infer<typeof CancelSubscriptionRequest
 
 export const CheckoutSessionRequestSchema = z.object({
   planId: z.string().uuid(),
-  billingInterval: z.enum(['monthly', 'yearly']),
+  billingInterval: z.enum(['weekly', 'monthly', 'yearly']),
   currency: z.string().length(3).transform((value) => value.toUpperCase()),
   successUrl: z.string().url(),
   cancelUrl: z.string().url(),
@@ -667,10 +667,13 @@ export const ReleaseAssetSchema = z.object({
 
 export type ReleaseAsset = z.infer<typeof ReleaseAssetSchema>;
 
+const releaseVersionPattern =
+  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+
 export const ReleaseCheckRequestSchema = z.object({
   platform: z.enum(['windows', 'macos', 'linux']),
   architecture: z.enum(['x64', 'arm64']),
-  currentVersion: z.string(),
+  currentVersion: z.string().regex(releaseVersionPattern),
   channel: z.string().default('stable'),
 });
 
@@ -916,7 +919,7 @@ export const PlanPriceByCountrySchema = z.object({
   country: z.string().length(2),
   currency: z.string().length(3),
   amountCents: z.number().int().nonnegative(),
-  billingInterval: z.enum(['monthly', 'yearly']),
+  billingInterval: z.enum(['weekly', 'monthly', 'yearly']),
   isAvailable: z.boolean(),
 });
 
@@ -933,6 +936,119 @@ export const PlanPricingResponseSchema = z.object({
 });
 
 export type PlanPricingResponse = z.infer<typeof PlanPricingResponseSchema>;
+
+// --- Server-authoritative credit pricing ---
+
+export const CreditTierSchema = z.object({
+  minQuantity: z.number().int().positive(),
+  maxQuantity: z.number().int().positive().nullable(),
+  unitPriceCents: z.number().int().positive(),
+  discountBps: z.number().int().min(0).max(9999),
+  label: z.string().optional(),
+});
+
+export type CreditTier = z.infer<typeof CreditTierSchema>;
+
+export const CreditPresetSchema = z.object({
+  quantity: z.number().int().positive(),
+  label: z.string().optional(),
+  isFeatured: z.boolean(),
+  totalCents: z.number().int().positive(),
+  unitPriceCents: z.number().int().positive(),
+  discountBps: z.number().int().min(0).max(9999),
+  savingsCents: z.number().int().nonnegative(),
+});
+
+export type CreditPreset = z.infer<typeof CreditPresetSchema>;
+
+export const CreditPriceBookSchema = z.object({
+  priceBookId: z.string().uuid(),
+  version: z.number().int().positive(),
+  currency: z.string().length(3),
+  region: z.string(),
+  baseUnitPriceCents: z.number().int().positive(),
+  minQuantity: z.number().int().positive(),
+  maxQuantity: z.number().int().positive(),
+  quantityStep: z.number().int().positive(),
+  tiers: z.array(CreditTierSchema),
+  presets: z.array(CreditPresetSchema),
+});
+
+export type CreditPriceBook = z.infer<typeof CreditPriceBookSchema>;
+
+export const CreditPricingResponseSchema = z.object({
+  ok: z.literal(true),
+  requestId: z.string(),
+  source: z.enum(['live', 'cache']),
+  retrievedAt: z.string(),
+  checkoutAvailable: z.boolean(),
+  region: z.string().length(2),
+  currency: z.string().length(3),
+  priceBook: CreditPriceBookSchema.nullable(),
+  reason: z.string().optional(),
+});
+
+export type CreditPricingResponse = z.infer<typeof CreditPricingResponseSchema>;
+
+export const CreditQuoteRequestSchema = z.object({
+  country: z.string().length(2),
+  currency: z.string().length(3),
+  quantity: z.number().int().positive().max(100_000_000),
+});
+
+export type CreditQuoteRequest = z.infer<typeof CreditQuoteRequestSchema>;
+
+export const CreditQuoteSchema = z.object({
+  priceBookId: z.string().uuid(),
+  pricingVersion: z.number().int().positive(),
+  currency: z.string().length(3),
+  region: z.string(),
+  quantity: z.number().int().positive(),
+  baseUnitPriceCents: z.number().int().positive(),
+  unitPriceCents: z.number().int().positive(),
+  totalCents: z.number().int().positive(),
+  savingsCents: z.number().int().nonnegative(),
+  discountBps: z.number().int().min(0).max(9999),
+  tier: z.object({
+    minQuantity: z.number().int().positive(),
+    maxQuantity: z.number().int().positive().nullable(),
+    label: z.string().optional(),
+  }),
+});
+
+export type CreditQuote = z.infer<typeof CreditQuoteSchema>;
+
+export const CreditQuoteResponseSchema = z.object({
+  ok: z.literal(true),
+  requestId: z.string(),
+  source: z.enum(['live', 'cache']),
+  checkoutAvailable: z.boolean(),
+  region: z.string().length(2),
+  currency: z.string().length(3),
+  quote: CreditQuoteSchema,
+});
+
+export type CreditQuoteResponse = z.infer<typeof CreditQuoteResponseSchema>;
+
+export const CreditPurchaseRequestSchema = z.object({
+  quantity: z.number().int().positive().max(100_000_000),
+  currency: z.string().length(3),
+  country: z.string().length(2).optional(),
+  successUrl: z.string().url(),
+  cancelUrl: z.string().url(),
+});
+
+export type CreditPurchaseRequest = z.infer<typeof CreditPurchaseRequestSchema>;
+
+export const CreditPurchaseResponseSchema = z.object({
+  ok: z.literal(true),
+  requestId: z.string(),
+  checkoutUrl: z.string().url(),
+  checkoutSessionId: z.string(),
+  quote: CreditQuoteSchema,
+});
+
+export type CreditPurchaseResponse = z.infer<typeof CreditPurchaseResponseSchema>;
 
 export const UserCountryPreferenceSchema = z.object({
   country: z.string().length(2).optional(),

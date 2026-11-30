@@ -9,6 +9,9 @@ export const EnvSchema = z.object({
   API_VERSION: z.string().default('v1'),
   REQUEST_ID_HEADER: z.string().default('X-Request-Id'),
   ALLOWED_ORIGINS: z.string().default('http://localhost:3000'),
+  // Optional allowlist for post-checkout browser redirects. When set, success
+  // and cancel URLs must originate from one of these VEYRA-owned origins.
+  CHECKOUT_REDIRECT_ORIGINS: z.string().optional(),
   LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace']).default('info'),
 
   // Supabase (optional until Phase 2)
