@@ -170,12 +170,15 @@ export async function getPlanPricingByCountry(
 
   if (error) throw error;
 
-  // Return configured regional offers and the explicitly configured USD offer.
-  // USD is never converted from a regional amount; every offer carries its own currency.
+  // Return configured regional offers and an explicitly configured USD offer
+  // only when the merchant market supports USD collection for this country.
+  // USD is never converted from a regional amount; every offer carries its own
+  // currency, and checkout always uses the listed currency.
+  const allowUsd = getCurrencyConfig(country, 'USD') !== null && currency.toUpperCase() !== 'USD';
   const { data: planPrices, error: priceError } = await adminClient
     .from('plan_prices')
     .select('plan_id, price_cents, currency, billing_interval, is_active')
-    .in('currency', [...new Set([currency, 'USD'])])
+    .in('currency', allowUsd ? [...new Set([currency, 'USD'])] : [currency])
     .eq('is_active', true)
     .gt('price_cents', 0);
 
