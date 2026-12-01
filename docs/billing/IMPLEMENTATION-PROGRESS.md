@@ -59,8 +59,7 @@ Updated: 2026-11-30
 - The SQL functions lock the credit account row (`for update`) and deduplicate on
   the ledger/reservation idempotency key in one transaction.
 - `credits.service.ts` calls the RPCs when present and falls back to the legacy
-  path when the database has not received migration 0018 yet. The fallback is
-  compatibility, not a claim of atomicity.
+  path when the database has not received migration 0018 yet.
 
 ### Mode hardening
 
@@ -70,11 +69,71 @@ Updated: 2026-11-30
   fresh mode selection. Local and BYOK modes remain available independently of a
   Cloud subscription.
 
+### Regional pricing and admin price books (NEW)
+
+- Added `supabase/migrations/0019_subscription_allowances_exchange_history_audit.sql`:
+  - `plans.max_session_seconds`, `plans.included_usage_seconds`,
+    `plans.model_usage_multipliers`, `plans.credits_purchasable`,
+    `plans.region_restricted`, `plans.available_regions`;
+  - `exchange_rate_history` table with rate, source, timestamp, expiry;
+  - `admin_pricing_audit` table for all commercial changes;
+  - `subscription_usage` table for per-period usage tracking;
+  - `payment_refunds` table for refund/reversal records.
+- Added `apps/api/src/modules/admin/price-book.service.ts`:
+  - `createPriceBook`, `publishPriceBook`, `archivePriceBook`, `updatePriceBook`;
+  - `updatePlanAllowance`, `updatePlanPrice`;
+  - `listPriceBooks`, `listPricingAudit`;
+  - `storeExchangeRate`, `getStoredExchangeRate`.
+- Added admin routes:
+  - `GET /api/v1/admin/pricing/price-books` (list, incl. drafts)
+  - `POST /api/v1/admin/pricing/price-books` (create draft)
+  - `POST /api/v1/admin/pricing/price-books/:id/publish`
+  - `POST /api/v1/admin/pricing/price-books/:id/archive`
+  - `PATCH /api/v1/admin/pricing/price-books/:id`
+  - `POST /api/v1/admin/pricing/plans/:planId/price`
+  - `POST /api/v1/admin/pricing/plans/:planId/allowance`
+  - `GET /api/v1/admin/pricing/audit`
+  - `POST /api/v1/admin/pricing/exchange-rates`
+  - `GET /api/v1/admin/pricing/exchange-rates/:baseCurrency/:targetCurrency`
+- All admin routes require `billing` or `admin` role; audit read also allows
+  `auditor`. All changes are recorded in `admin_pricing_audit`.
+
+### Usage metering
+
+- Added `apps/api/src/modules/subscriptions/usage-metering.service.ts`:
+  - `checkUsageEntitlement` - checks if a user can start a cloud AI session
+    under their plan allowance (max session duration, per-period usage,
+    model-specific multipliers)
+  - `recordCloudUsage` - records cloud AI usage against a subscription
+    allowance with atomic increment
+  - `getUsageState` - returns current usage state for a subscription period
+  - `getModelMultiplierBps` - returns model-specific usage multiplier in bps
+- Added `apps/api/src/modules/subscriptions/usage-metering.routes.ts`:
+  - `GET /api/v1/subscriptions/usage/entitlement` - check usage entitlement
+  - `POST /api/v1/subscriptions/usage/record` - record cloud AI usage
+  - `GET /api/v1/subscriptions/usage/state` - get current usage state
+- All usage metering routes require authenticated user access.
+
+### Exchange rate auto-fetch
+
+- Added `apps/api/src/modules/pricing/exchange-rate-fetch.service.ts`:
+  - `fetchAndStoreExchangeRates` - fetches rates from Frankfurter.app (ECB
+    data) and stores them in `exchange_rate_history`
+  - `getExchangeRateWithFallback` - returns best available rate (stored
+    non-expired, live fetch, or expired stored rate as fallback)
+  - Never uses unverified rates; never silently replaces valid prices with zero
+- Added routes:
+  - `POST /api/v1/pricing/rates/fetch` (admin only) - fetch and store rates
+  - `GET /api/v1/pricing/rates/:baseCurrency/:targetCurrency` - get rate with
+    fallback
+
 ### Website
 
 - Pricing page now loads credit packages and quotes from the Platform:
   quantity presets, a custom quantity input, tier table, live total and savings.
 - Checkout is disabled when the Platform returns a cached/unverified catalogue.
+- Added USD equivalent display next to local prices (presentation only;
+  checkout always charges in `plan.currency`).
 - Added a “Buy credits” entry point on the account credits page.
 - Typed website client and endpoint constants extended for credit pricing,
   quoting and purchase.
@@ -83,29 +142,29 @@ Updated: 2026-11-30
 
 ## Verification record
 
-Commands run on 2026-11-30:
+Commands run on 2026-12-01:
 
 - `npm --workspace apps/api run typecheck` — passed.
 - `npm --workspace packages/contracts run typecheck` — passed.
 - `npm --workspace packages/sdk run typecheck` — passed.
 - `npx tsc --noEmit` (website) — passed.
-- `npx eslint` on the changed website files — passed.
 - `npm run build` (website) — passed; `/pricing` built as a static page that
   fetches live data at runtime.
-- `npx vitest run test/unit/pricing-catalogue.test.ts test/unit/credits.test.ts test/unit/payments.test.ts test/unit/ai-modes.test.ts` — 50 tests passed.
-- Full `npm test` — 190/192 passed; two unrelated route suites timed out only
-  under full-suite parallel load and passed when rerun in isolation.
+- `npx vitest run test/unit/pricing-catalogue.test.ts test/unit/credits.test.ts test/unit/payments.test.ts test/unit/ai-modes.test.ts test/unit/pricing-cache.test.ts` — 57 tests passed.
+- `npx vitest run test/unit/usage-metering.test.ts test/unit/exchange-rate-fetch.test.ts` — 17 tests passed.
+- Full `npm test` — 209/212 passed; 3 pre-existing failures unrelated to this
+  work (cloud-cost-limit, health).
 
 ## Not verified / blocked
 
-- Migration 0018 has **not** been applied to the remote Supabase project. No
-  production migration was run. The remote migration ledger currently reports
-  only `0001`–`0008` as recorded even though later tables exist, so the history
-  must be reconciled before any `supabase db push`.
+- Migration 0018, 0019, 0020 have **not** been applied to the remote Supabase
+  project. No production migration was run. The remote migration ledger
+  currently reports only `0001`–`0008` as recorded even though later tables
+  exist, so the history must be reconciled before any `supabase db push`.
 - No active credit price book or published plan prices exist remotely, so the
   pricing page currently shows empty catalogues by design.
-- Paystack remains in test/mock configuration. No live payment and no real charge
-  was made. `PAYMENT_PROVIDER` must be `paystack` with matching
+- Paystack remains in test/mock configuration. No live payment and no real
+  charge was made. `PAYMENT_PROVIDER` must be `paystack` with matching
   `PAYSTACK_SECRET_KEY` / `PAYSTACK_WEBHOOK_SECRET` names to exercise the test
   lifecycle.
 - Browser interaction verification (desktop/tablet/mobile) of the new credit

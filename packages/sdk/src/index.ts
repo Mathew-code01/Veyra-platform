@@ -505,6 +505,13 @@ export class VeyraClient {
         deviceLimit: number;
         isActive: boolean;
         isDevFixture: boolean;
+        cloudAiMonthlyCostLimitCents: number | null;
+        maxSessionSeconds: number | null;
+        includedUsageSeconds: number | null;
+        modelUsageMultipliers: Record<string, number> | null;
+        creditsPurchasable: boolean;
+        regionRestricted: boolean;
+        availableRegions: string[] | null;
         createdAt: string;
       }>;
     }>('GET', API_PATHS.plansList);
@@ -526,6 +533,13 @@ export class VeyraClient {
         deviceLimit: number;
         isActive: boolean;
         isDevFixture: boolean;
+        cloudAiMonthlyCostLimitCents: number | null;
+        maxSessionSeconds: number | null;
+        includedUsageSeconds: number | null;
+        modelUsageMultipliers: Record<string, number> | null;
+        creditsPurchasable: boolean;
+        regionRestricted: boolean;
+        availableRegions: string[] | null;
         createdAt: string;
       };
     }>('GET', API_PATHS.plansGet(planId));

@@ -9,6 +9,7 @@ import devicesPlugin from './modules/devices/devices.routes.ts';
 import entitlementsPlugin from './modules/entitlements/entitlements.routes.ts';
 import plansPlugin from './modules/plans/plans.routes.ts';
 import subscriptionsPlugin from './modules/subscriptions/subscriptions.routes.ts';
+import usageMeteringPlugin from './modules/subscriptions/usage-metering.routes.ts';
 import paymentsPlugin from './modules/payments/payments.routes.ts';
 import creditsPlugin from './modules/credits/credits.routes.ts';
 import usagePlugin from './modules/usage/usage.routes.ts';
@@ -23,6 +24,9 @@ import backupsPlugin from './modules/backups/backup.routes.ts';
 import notificationsPlugin from './modules/notifications/notification.routes.ts';
 import adminPlugin from './modules/admin/admin.routes.ts';
 import accountPlugin from './modules/account/account.routes.ts';
+import aiModesPlugin from './modules/account/ai-modes.routes.ts';
+import providersPlugin from './modules/providers/providers.routes.ts';
+import documentsPlugin from './modules/documents/documents.routes.ts';
 import securityPlugin from './middleware/security.middleware.ts';
 import healthPlugin from './routes/health.ts';
 import { getLogger } from './lib/logger.ts';
@@ -98,6 +102,9 @@ export async function buildApp(): Promise<ReturnType<typeof fastify>> {
   // Subscriptions routes (subscription management)
   await app.register(subscriptionsPlugin, { prefix: '/api/v1/subscriptions' });
 
+  // Usage metering routes (entitlement checks, usage recording)
+  await app.register(usageMeteringPlugin, { prefix: '/api/v1/subscriptions' });
+
   // Payments routes (checkout, webhooks, reconciliation)
   await app.register(paymentsPlugin, { prefix: '/api/v1/payments' });
 
@@ -139,6 +146,9 @@ export async function buildApp(): Promise<ReturnType<typeof fastify>> {
 
   // Account routes (status, deletion, export, role management)
   await app.register(accountPlugin, { prefix: '/api/v1/account' });
+  await app.register(aiModesPlugin, { prefix: '/api/v1/account' });
+  await app.register(providersPlugin, { prefix: '/api/v1/providers' });
+  await app.register(documentsPlugin, { prefix: '/api/v1/documents' });
 
   // 404 handler (setNotFoundHandler avoids method conflicts with CORS)
   app.setNotFoundHandler((request, reply) => {

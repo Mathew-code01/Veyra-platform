@@ -1,5 +1,9 @@
 import type { FastifyPluginAsync } from 'fastify';
 import { exchangeRateService } from './exchange-rate.service.js';
+import { getSupabaseAdmin } from '../../integrations/supabase/client.js';
+import { authenticateUser } from '../auth/auth.service.js';
+import { hasAdminRole } from '../account/account.service.js';
+import { fetchAndStoreExchangeRates, getExchangeRateWithFallback } from './exchange-rate-fetch.service.js';
 
 const exchangeRatePlugin: FastifyPluginAsync = async (fastify) => {
   // --- Get latest exchange rates ---
@@ -197,6 +201,112 @@ const exchangeRatePlugin: FastifyPluginAsync = async (fastify) => {
             message: 'Failed to fetch historical exchange rate',
             status: 500,
           },
+        });
+      }
+    }
+  );
+
+  // --- Fetch and store exchange rates from Frankfurter (admin only) ---
+  fastify.post(
+    '/rates/fetch',
+    async (request, reply) => {
+      const requestId = request.id ?? 'unknown';
+
+      const authHeader = request.headers.authorization;
+      if (!authHeader?.startsWith('Bearer ')) {
+        return reply.status(401).send({
+          ok: false,
+          requestId,
+          error: { code: 'UNAUTHORIZED', message: 'Missing or invalid authorization header.', status: 401 },
+        });
+      }
+
+      const accessToken = authHeader.substring(7);
+      const user = await authenticateUser(accessToken);
+      if (!user) {
+        return reply.status(401).send({
+          ok: false,
+          requestId,
+          error: { code: 'UNAUTHORIZED', message: 'Invalid or expired session.', status: 401 },
+        });
+      }
+
+      const adminClient = getSupabaseAdmin();
+      if (!(await hasAdminRole(adminClient, user.id, 'billing')) && !(await hasAdminRole(adminClient, user.id, 'admin'))) {
+        return reply.status(403).send({
+          ok: false,
+          requestId,
+          error: { code: 'FORBIDDEN', message: 'Billing administrator access is required.', status: 403 },
+        });
+      }
+
+      try {
+        const body = request.body as { ttlHours?: number } | undefined;
+        const result = await fetchAndStoreExchangeRates(adminClient, user.id, {
+          ttlHours: body?.ttlHours ?? 24,
+        });
+        return reply.send({
+          ok: true,
+          requestId,
+          fetched: result.fetched,
+          failed: result.failed,
+        });
+      } catch (err) {
+        request.log.error({ requestId, err }, 'exchange rate fetch error');
+        return reply.status(500).send({
+          ok: false,
+          requestId,
+          error: { code: 'EXCHANGE_RATE_FETCH_ERROR', message: 'Failed to fetch exchange rates.', status: 500 },
+        });
+      }
+    }
+  );
+
+  // --- Get best available rate for a currency pair (with live fetch fallback) ---
+  fastify.get(
+    '/rates/:baseCurrency/:targetCurrency',
+    async (request, reply) => {
+      const requestId = request.id ?? 'unknown';
+      const { baseCurrency, targetCurrency } = request.params as { baseCurrency: string; targetCurrency: string };
+
+      const authHeader = request.headers.authorization;
+      if (!authHeader?.startsWith('Bearer ')) {
+        return reply.status(401).send({
+          ok: false,
+          requestId,
+          error: { code: 'UNAUTHORIZED', message: 'Missing or invalid authorization header.', status: 401 },
+        });
+      }
+
+      const accessToken = authHeader.substring(7);
+      const user = await authenticateUser(accessToken);
+      if (!user) {
+        return reply.status(401).send({
+          ok: false,
+          requestId,
+          error: { code: 'UNAUTHORIZED', message: 'Invalid or expired session.', status: 401 },
+        });
+      }
+
+      try {
+        const adminClient = getSupabaseAdmin();
+        const rate = await getExchangeRateWithFallback(adminClient, baseCurrency, targetCurrency, {
+          allowLiveFetch: true,
+        });
+        if (!rate) {
+          return reply.status(404).send({
+            ok: false,
+            requestId,
+            error: { code: 'RATE_NOT_FOUND', message: 'No exchange rate available for this currency pair.', status: 404 },
+          });
+        }
+        return reply.send({ ok: true, requestId, ...rate });
+      } catch (err) {
+        request.log.error({ requestId, err }, 'exchange rate lookup error');
+        return reply.status(500).send({
+          ok: false,
+          requestId,
+          error: { code: 'EXCHANGE_RATE_LOOKUP_ERROR', message: 'Unable to look up exchange rate.', status: 500 },
         });
       }
     }

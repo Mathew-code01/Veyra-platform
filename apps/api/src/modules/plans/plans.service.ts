@@ -9,7 +9,7 @@ import { getSupabaseAdmin } from '../../integrations/supabase/client.js';
 export async function listPlans(userClient: ReturnType<typeof getSupabaseUser>) {
   const { data, error } = await userClient
     .from('plans')
-    .select('id, name, family, description, billing_interval, price_cents, currency, features, device_limit, is_active, is_published, is_dev_fixture, cloud_ai_monthly_cost_limit_cents, created_at')
+    .select('id, name, family, description, billing_interval, price_cents, currency, features, device_limit, is_active, is_published, is_dev_fixture, cloud_ai_monthly_cost_limit_cents, max_session_seconds, included_usage_seconds, model_usage_multipliers, credits_purchasable, region_restricted, available_regions, created_at')
     .eq('is_active', true)
     .eq('is_published', true)
     .eq('is_dev_fixture', false)
@@ -33,6 +33,12 @@ export async function listPlans(userClient: ReturnType<typeof getSupabaseUser>) 
       isPublished: p.is_published,
       isDevFixture: p.is_dev_fixture,
       cloudAiMonthlyCostLimitCents: p.cloud_ai_monthly_cost_limit_cents ?? null,
+      maxSessionSeconds: p.max_session_seconds ?? null,
+      includedUsageSeconds: p.included_usage_seconds ?? null,
+      modelUsageMultipliers: p.model_usage_multipliers as Record<string, number> | null,
+      creditsPurchasable: p.credits_purchasable,
+      regionRestricted: p.region_restricted,
+      availableRegions: p.available_regions as string[] | null,
       createdAt: p.created_at,
     })),
   };
@@ -44,7 +50,7 @@ export async function listPlans(userClient: ReturnType<typeof getSupabaseUser>) 
 export async function getPlan(userClient: ReturnType<typeof getSupabaseUser>, planId: string) {
   const { data, error } = await userClient
     .from('plans')
-    .select('id, name, family, description, billing_interval, price_cents, currency, features, device_limit, is_active, is_published, is_dev_fixture, cloud_ai_monthly_cost_limit_cents, created_at')
+    .select('id, name, family, description, billing_interval, price_cents, currency, features, device_limit, is_active, is_published, is_dev_fixture, cloud_ai_monthly_cost_limit_cents, max_session_seconds, included_usage_seconds, model_usage_multipliers, credits_purchasable, region_restricted, available_regions, created_at')
     .eq('id', planId)
     .eq('is_active', true)
     .eq('is_published', true)
@@ -69,6 +75,12 @@ export async function getPlan(userClient: ReturnType<typeof getSupabaseUser>, pl
       isPublished: data.is_published,
       isDevFixture: data.is_dev_fixture,
       cloudAiMonthlyCostLimitCents: data.cloud_ai_monthly_cost_limit_cents ?? null,
+      maxSessionSeconds: data.max_session_seconds ?? null,
+      includedUsageSeconds: data.included_usage_seconds ?? null,
+      modelUsageMultipliers: data.model_usage_multipliers as Record<string, number> | null,
+      creditsPurchasable: data.credits_purchasable,
+      regionRestricted: data.region_restricted,
+      availableRegions: data.available_regions as string[] | null,
       createdAt: data.created_at,
     },
   };
