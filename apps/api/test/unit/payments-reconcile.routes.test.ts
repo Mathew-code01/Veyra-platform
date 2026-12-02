@@ -104,4 +104,25 @@ describe('POST /api/v1/payments/reconcile', () => {
       await app.close();
     }
   });
+
+  it('returns a safe error when reconciliation fails', async () => {
+    mocks.hasAdminRole.mockResolvedValue(true);
+    mocks.reconcileSubscriptions.mockRejectedValue(new Error('database unavailable'));
+    const app = await createApp();
+    try {
+      const response = await app.inject({
+        method: 'POST',
+        url: '/api/v1/payments/reconcile',
+        headers: { authorization: 'Bearer access-token' },
+      });
+
+      expect(response.statusCode).toBe(500);
+      expect(response.json()).toMatchObject({
+        ok: false,
+        error: { code: 'RECONCILIATION_ERROR' },
+      });
+    } finally {
+      await app.close();
+    }
+  });
 });

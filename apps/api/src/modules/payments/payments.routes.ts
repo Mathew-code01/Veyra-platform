@@ -15,7 +15,15 @@ import {
 } from './payments.service.js';
 import { createPaymentProvider } from './payment-provider.js';
 import { authenticateUser } from '../auth/auth.service.js';
+import { getLogger } from '../../lib/logger.js';
 
+function isMissingPaymentSchema(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const e = error as { code?: string; message?: string };
+  return e.code === 'PGRST205' || e.code === '42P01' || e.code === '42703' ||
+    String(e.message ?? '').includes('schema cache') ||
+    String(e.message ?? '').includes('does not exist');
+}
 
 const paymentsPlugin: FastifyPluginAsync = async (fastify) => {
   // --- Create checkout session ---
@@ -351,8 +359,20 @@ const paymentsPlugin: FastifyPluginAsync = async (fastify) => {
 
         return reply.status(404).send({ ok: false, requestId, error: { code: 'NOT_FOUND', message: 'No payment with that reference was found for this account.', status: 404 } });
       } catch (err) {
-        request.log.error({ requestId, err }, 'payment status error');
-        return reply.status(500).send({ ok: false, requestId, error: { code: 'PAYMENT_STATUS_ERROR', message: 'Unable to fetch payment status.', status: 500 } });
+        getLogger().error({ requestId, reference, err }, 'payment status error');
+        const missingSchema = isMissingPaymentSchema(err);
+        const status = missingSchema ? 503 : 500;
+        return reply.status(status).send({
+          ok: false,
+          requestId,
+          error: {
+            code: missingSchema ? 'PAYMENT_STATUS_UNAVAILABLE' : 'PAYMENT_STATUS_ERROR',
+            message: missingSchema
+              ? 'Payment records are not available yet for this account.'
+              : 'Unable to fetch payment status.',
+            status,
+          },
+        });
       }
     }
   );

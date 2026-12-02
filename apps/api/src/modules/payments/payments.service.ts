@@ -661,26 +661,91 @@ export async function listCustomerPayments(
 }
 
 /**
- * Reconciliation: sync subscription status from payment provider.
- * Called periodically to ensure our DB matches provider state.
+ * Statuses that still confer a paid entitlement before the current period ends.
+ * Only these may be downgraded by a local pass: reconciliation must never
+ * activate a subscription without a verified provider event.
+ */
+const RECONCILIABLE_SUBSCRIPTION_STATUSES = new Set(['active', 'trialing', 'grace_period', 'past_due']);
+
+/**
+ * Reconciliation: apply a conservative local consistency pass to subscriptions.
+ *
+ * The Paystack adapter has no "list subscriptions" API, so there is no verified
+ * provider state to compare against here. This pass only revokes entitlements
+ * that have already expired locally (the billing period has ended); it never
+ * grants or restores access from unverified data. Updates are scoped by id,
+ * user and current status, which makes the pass idempotent and prevents one
+ * user's row from changing another user's subscription.
+ *
+ * `actorUserId`, when supplied by an authenticated admin caller, records an
+ * audit event. Background callers have no actor and must not fabricate one,
+ * since admin_audit_events.admin_user_id references a real profile.
  */
 export async function reconcileSubscriptions(
   adminClient: ReturnType<typeof getSupabaseAdmin>,
+  actorUserId?: string,
 ) {
-  // In a real implementation, this would list all subscriptions from the payment provider
-  // and compare with our database. For mock, this returns the count of subscriptions.
   const { data: subscriptions, error } = await adminClient
     .from('subscriptions')
-    .select('id, provider_subscription_id, status');
+    .select('id, user_id, provider_subscription_id, status, current_period_end, cancel_at_period_end, canceled_at');
 
   if (error) throw error;
 
+  const now = new Date();
+  let expired = 0;
+  let auditError: string | undefined;
+  const reconciledSubscriptions: Array<{
+    id: string;
+    providerSubscriptionId: string | null;
+    status: string;
+  }> = [];
+
+  for (const sub of subscriptions ?? []) {
+    let status: string = sub.status;
+    const periodEnd = typeof sub.current_period_end === 'string' ? Date.parse(sub.current_period_end) : NaN;
+
+    if (
+      Number.isFinite(periodEnd) &&
+      periodEnd <= now.getTime() &&
+      RECONCILIABLE_SUBSCRIPTION_STATUSES.has(sub.status)
+    ) {
+      const { error: updateError } = await adminClient
+        .from('subscriptions')
+        .update({
+          status: 'canceled',
+          cancel_at_period_end: true,
+          ...(sub.canceled_at ? {} : { canceled_at: now.toISOString() }),
+        })
+        .eq('id', sub.id)
+        .eq('user_id', sub.user_id)
+        .eq('status', sub.status);
+      if (updateError) throw updateError;
+
+      status = 'canceled';
+      expired++;
+    }
+
+    reconciledSubscriptions.push({
+      id: sub.id,
+      providerSubscriptionId: sub.provider_subscription_id,
+      status,
+    });
+  }
+
+  if (actorUserId) {
+    const { error: auditInsertError } = await adminClient.from('admin_audit_events').insert({
+      admin_user_id: actorUserId,
+      action: 'subscription_reconciliation',
+      target_type: 'subscription',
+      metadata: { expired, reconciled: reconciledSubscriptions.length },
+    });
+    if (auditInsertError) auditError = auditInsertError.message;
+  }
+
   return {
-    reconciled: (subscriptions ?? []).length,
-    subscriptions: (subscriptions ?? []).map((s) => ({
-      id: s.id,
-      providerSubscriptionId: s.provider_subscription_id,
-      status: s.status,
-    })),
+    reconciled: reconciledSubscriptions.length,
+    expired,
+    subscriptions: reconciledSubscriptions,
+    ...(auditError ? { auditError } : {}),
   };
 }

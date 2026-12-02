@@ -22,6 +22,18 @@ import {
 
 export const CREDIT_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 
+/**
+ * Missing-schema errors mean optional commercial configuration has not been
+ * deployed yet. They must never surface as a 500 to the pricing page.
+ */
+export function isMissingPricingSchema(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const e = error as { code?: string; message?: string };
+  return e.code === 'PGRST205' || e.code === '42P01' || e.code === '42703' ||
+    String(e.message ?? '').includes('schema cache') ||
+    String(e.message ?? '').includes('does not exist');
+}
+
 const lastKnownGoodCreditCatalogue = new Map<
   string,
   { value: CreditCataloguePresentation; retrievedAt: string }
@@ -83,7 +95,10 @@ async function findActiveBook(
       .limit(1)
       .maybeSingle();
 
-    if (error) throw error;
+    if (error) {
+      if (isMissingPricingSchema(error)) return null;
+      throw error;
+    }
     if (data) return data as BookRow;
   }
 
@@ -166,10 +181,35 @@ export async function getCreditCatalogue(
     };
   }
 
-  const config = await loadBookConfig(adminClient, row);
+  let config: CreditPriceBookConfig;
+  try {
+    config = await loadBookConfig(adminClient, row);
+  } catch (error) {
+    if (isMissingPricingSchema(error)) {
+      return {
+        available: false,
+        reason: 'CREDIT_PRICING_NOT_CONFIGURED',
+        priceBook: null,
+        checkoutAvailable: false,
+        source: 'live',
+        retrievedAt: new Date().toISOString(),
+      };
+    }
+    throw error;
+  }
+
   const validation = validateCreditPriceBook(config);
   if (!validation.ok) {
-    throw new PricingConfigurationError('INVALID_CREDIT_TIER', validation.message);
+    // Fail closed without breaking the public page. No price is invented and
+    // checkout stays disabled until an administrator fixes the book.
+    return {
+      available: false,
+      reason: `INVALID_CREDIT_PRICE_BOOK: ${validation.message}`,
+      priceBook: null,
+      checkoutAvailable: false,
+      source: 'live',
+      retrievedAt: new Date().toISOString(),
+    };
   }
 
   const priceBook = presentCreditBook(config);
@@ -216,6 +256,13 @@ export async function quoteCreditPurchaseFromDb(
     const quote = quoteCreditPurchase(config, quantity);
     return { ok: true, quote, priceBook: config };
   } catch (error) {
+    if (isMissingPricingSchema(error)) {
+      return {
+        ok: false,
+        code: 'CREDIT_PRICING_NOT_CONFIGURED',
+        message: 'Credit pricing is not configured for this region yet.',
+      };
+    }
     if (error instanceof PricingConfigurationError) {
       return { ok: false, code: error.code, message: error.message };
     }

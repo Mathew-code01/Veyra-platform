@@ -13,6 +13,7 @@ import {
   quoteCreditPurchaseFromDb,
 } from './credit-pricing.service.js';
 import { authenticateUser } from '../auth/auth.service.js';
+import { getLogger } from '../../lib/logger.js';
 import {
   defaultBillingCountry,
   extractGeoCountry,
@@ -147,7 +148,7 @@ const pricingPlugin: FastifyPluginAsync = async (fastify) => {
           requestId,
           source: 'live',
           retrievedAt: new Date().toISOString(),
-          checkoutAvailable: true,
+          checkoutAvailable: result.plans.length > 0,
           country: result.country,
           currency: result.currency,
           currencySymbol: result.currencySymbol,
@@ -157,7 +158,7 @@ const pricingPlugin: FastifyPluginAsync = async (fastify) => {
       } catch (err) {
         const cached = getLastKnownGoodPlanPricing(country.toUpperCase(), currency.toUpperCase());
         if (cached) {
-          request.log.warn({ requestId, country, currency }, 'serving last-known-good pricing for display; checkout remains disabled');
+          getLogger().warn({ requestId, country, currency }, 'serving last-known-good pricing for display; checkout remains disabled');
           return reply.send({
             ok: true,
             requestId,
@@ -171,14 +172,14 @@ const pricingPlugin: FastifyPluginAsync = async (fastify) => {
             plans: cached.plans,
           });
         }
-        request.log.error({ requestId, err }, 'pricing by country error');
-        return reply.status(500).send({
+        getLogger().error({ requestId, country, currency, err }, 'pricing by country error');
+        return reply.status(503).send({
           ok: false,
           requestId,
           error: {
-            code: 'PRICING_ERROR',
-            message: err instanceof Error ? err.message : 'Pricing lookup failed.',
-            status: 500,
+            code: 'PRICING_UNAVAILABLE',
+            message: 'Pricing is temporarily unavailable.',
+            status: 503,
           },
         });
       }
@@ -235,7 +236,7 @@ const pricingPlugin: FastifyPluginAsync = async (fastify) => {
       } catch (err) {
         const cached = getLastKnownGoodCreditCatalogue(normalizedCountry, normalizedCurrency);
         if (cached) {
-          request.log.warn(
+          getLogger().warn(
             { requestId, country: normalizedCountry, currency: normalizedCurrency },
             'serving last-known-good credit catalogue for display; checkout remains disabled',
           );
@@ -250,14 +251,17 @@ const pricingPlugin: FastifyPluginAsync = async (fastify) => {
             priceBook: cached,
           });
         }
-        request.log.error({ requestId, err }, 'credit catalogue error');
-        return reply.status(500).send({
+        getLogger().error(
+          { requestId, country: normalizedCountry, currency: normalizedCurrency, err },
+          'credit catalogue lookup failed',
+        );
+        return reply.status(503).send({
           ok: false,
           requestId,
           error: {
-            code: 'CREDIT_PRICING_ERROR',
-            message: err instanceof Error ? err.message : 'Credit pricing lookup failed.',
-            status: 500,
+            code: 'CREDIT_PRICING_UNAVAILABLE',
+            message: 'Credit pricing is temporarily unavailable.',
+            status: 503,
           },
         });
       }
@@ -320,14 +324,14 @@ const pricingPlugin: FastifyPluginAsync = async (fastify) => {
           quote: result.quote,
         });
       } catch (err) {
-        request.log.error({ requestId, err }, 'credit quote error');
-        return reply.status(500).send({
+        getLogger().error({ requestId, country, currency, err }, 'credit quote error');
+        return reply.status(503).send({
           ok: false,
           requestId,
           error: {
-            code: 'CREDIT_QUOTE_ERROR',
-            message: 'Credit quote could not be computed.',
-            status: 500,
+            code: 'CREDIT_QUOTE_UNAVAILABLE',
+            message: 'Credit quote could not be computed right now.',
+            status: 503,
           },
         });
       }
