@@ -2,46 +2,79 @@
 
 ## Existing integration
 
-The Platform API has a Paystack provider adapter, server-side checkout initialization, transaction verification, webhook route, and a mock provider for tests. Checkout is fail-closed unless `PAYMENTS_MODE=test` and `PAYMENTS_LIVE_ENABLED=false`; this is a development safety gate, not a production launch configuration. The live flow has not been verified and no payment was initiated during this work.
+The Platform API has one payment provider: Paystack (plus an in-memory mock for
+tests). Checkout initialization, transaction verification, status lookup,
+webhook processing, refunds and reconciliation routes are server-side. The
+Website and Desktop never receive provider secrets and never grant entitlements
+from a return URL.
 
-The subscription checkout path reads `plan_prices` from the database and requires the configured Paystack plan code for recurring billing. The client does not set the authoritative price. Credit checkout now uses the same adapter for a one-time transaction: the quantity is quoted from an active versioned price book, an immutable intent is stored, and credits are granted only after a verified `charge.success` webhook.
+Checkout is fail-closed unless `PAYMENTS_MODE=test` and
+`PAYMENTS_LIVE_ENABLED=false`. No live payment was performed and live mode was
+not enabled during this work.
+
+## Supported currencies (official documentation)
+
+Verified from `https://support.paystack.com/en/articles/2130690`:
+
+| Merchant country | Currencies it can collect |
+|---|---|
+| Nigeria | NGN, USD (eligible businesses with a USD domiciliary account) |
+| Kenya | KES, USD (eligible businesses with a USD bank account) |
+| Ghana | GHS |
+| South Africa | ZAR |
+| Côte d'Ivoire | XOF |
+
+International cardholders can pay a South African merchant in ZAR; that does
+**not** mean the merchant can collect USD. The Website therefore treats any
+USD figure for ZAR/GHS markets as an indicative comparison and states that
+checkout charges the published local currency. Actual USD checkout is only
+offered for markets where the merchant is configured for USD. Verify USD in the
+Paystack Dashboard before enabling it; do not infer capability from the
+customer's card.
 
 ## Webhook signatures
 
-The API now accepts Paystack's timestamped `Paystack-Signature` header and retains legacy `x-paystack-signature` while accounts migrate. Timestamped checks parse every `v1` entry, enforce a 300-second time window, sign timestamp + `.` + raw-body bytes with HMAC-SHA512, and compare digest bytes using Node's constant-time comparison. The current configuration has one webhook signing secret; rotation requires deployment/config support for overlapping secrets before rotating.
+The API accepts Paystack's timestamped `Paystack-Signature` header and the
+legacy `x-paystack-signature` during migration. Timestamped checks parse all
+`v1` entries, enforce a 300-second window, sign `timestamp + "." + raw body`
+with HMAC-SHA512, and compare with `crypto.timingSafeEqual`. The raw-body
+parser is configured in the Fastify app so HMAC input bytes are preserved.
+Event delivery is at-least-once; durable event uniqueness and atomic fulfilment
+are enforced independently of signatures.
 
-The raw-body hook is configured in the Fastify app. Preserve exact request bytes through parsing. Webhook event delivery is at-least-once, so durable event uniqueness and atomic fulfillment remain necessary independently of signature verification.
+## Checkout invariants
 
-Official references:
+1. Authenticate from the Platform session; never trust a browser user ID.
+2. Resolve product/price server-side and store an immutable pending intent.
+3. Use integer minor units, the published currency and a unique reference.
+4. Re-verify the transaction with Paystack on a successful webhook.
+5. Fulfil once under a unique idempotency key in a database transaction.
+6. Browser callbacks are status display only.
 
-- [Paystack webhooks](https://paystack.com/docs/payments/webhooks/)
-- [Paystack transaction API](https://paystack.com/docs/api/transaction/)
+Credit amounts use a server quote snapshot (price-book version, quantity, unit
+price, total). Subscription amounts use the published `plan_prices` row. No
+exchange rate is applied at checkout.
 
 ## Required configuration (names only)
 
 - `PAYMENT_PROVIDER=paystack`
-- `PAYMENTS_MODE` (test vs production control)
-- `PAYMENTS_LIVE_ENABLED` (explicit live gate)
-- `PAYSTACK_PUBLIC_KEY`
-- `PAYSTACK_SECRET_KEY`
-- `PAYSTACK_WEBHOOK_SECRET` (webhook signing secret, not a browser value)
-- Supabase URL and server-side service credentials
-- Platform API public origin and allowed website/desktop origins
-- Published `plans`/`plan_prices`, including Paystack recurring plan codes
-- An active `credit_price_books` row with gapless tiers and presets for each
-  currency that should expose credit packages
-- Optional `CHECKOUT_REDIRECT_ORIGINS` allowlist for success/cancel URLs
-- Public webhook URL configured in the matching Paystack test/live dashboard
+- `PAYMENTS_MODE` and `PAYMENTS_LIVE_ENABLED`
+- `PAYSTACK_PUBLIC_KEY`, `PAYSTACK_SECRET_KEY`, `PAYSTACK_WEBHOOK_SECRET`
+- Published `plans` / `plan_prices` including verified Paystack plan codes
+- An active approved `credit_price_books` entry with tiers/presets per currency
+- Optional `CHECKOUT_REDIRECT_ORIGINS` allowlist
+- Public webhook URL configured in the matching Paystack test dashboard
+- Supabase service credentials and reconciled migration history
 
-Never place secret values in source, reports, browser bundles or logs. Test and live Paystack keys and webhook destinations are separate configurations. Do not use live credentials or real charges for verification.
+Never place secret values in source, reports, browser bundles or logs.
 
 ## Remaining launch work
 
-Apply migration 0018 after reconciling the remote migration ledger (which
-currently records only 0001–0008). Seed an approved credit price book. Run the
-full Paystack test lifecycle for both a subscription and a one-time credit
-purchase, including duplicate delivery and a handler retry. Add refunds,
-reversals and one-time purchase reconciliation. Verify recurring renewal,
-cancellation and expiry behaviour against the configured Paystack account.
-Then review production configuration separately. Production migration, live mode
-and production payments were not performed.
+Apply and rehearse migrations 0017–0021 after reconciling the remote ledger,
+seed approved price books and plan prices, configure Paystack test credentials
+under the exact names above, run the full test-mode lifecycle for a
+subscription and a one-time credit purchase (including duplicate and
+out-of-order webhooks), verify recurring renewal/cancellation/expiry, complete
+reconciliation and subscription refund handling, and separately review
+production configuration. Production migration, live mode and live payments
+were not performed.

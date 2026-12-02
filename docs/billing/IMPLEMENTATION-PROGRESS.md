@@ -1,175 +1,136 @@
 # Billing Implementation Progress
 
-Updated: 2026-11-30
+Updated: 2026-12-02
 
 ## Implemented in this pass
 
-### Server-authoritative pricing engine
+### Regional country and currency resolution
 
-- Added `apps/api/src/modules/pricing/pricing-catalogue.ts`: a pure, integer-only
-  pricing module that validates and presents subscription offers and credit
-  price books.
-- Enforces the commercial relationships `4 × weekly > monthly` and
-  `12 × monthly > yearly`. An annual offer must also be strictly cheaper than
-  twelve monthly invoices.
-- Annual discount and equivalent-monthly values are derived server-side; no
-  browser-calculated or hardcoded price is treated as authoritative.
-- Credit price books are versioned per region/currency with gapless, strictly
-  improving unit-price tiers, a minimum/maximum quantity and a quantity step.
-- Unit prices are rounded up to the next minor unit so rounding never
-  undercharges.
+- Added `apps/api/src/modules/pricing/country-resolution.service.ts`:
+  - explicit customer selection > persisted account country > trusted edge
+    geolocation > configured default (`DEFAULT_BILLING_COUNTRY`);
+  - edge headers (`cf-ipcountry`, `x-vercel-ip-country`, `x-country-code`)
+    are ignored unless `TRUST_GEO_HEADERS=true` (deploy only behind a trusted
+    proxy). Unknown sentinel codes (`XX`, `ZZ`, `T1`) are rejected;
+  - no IP or precise location is returned to clients.
+- Added `GET /api/v1/pricing/resolve` (public) and rewrote
+  `GET /api/v1/pricing/detect` (authenticated) to use the resolver.
+- Added `PUT /api/v1/account/billing-country` for authenticated users, backed
+  by `profiles.billing_country` (migration 0021, unapplied). Without that
+  column the endpoint responds with `persisted: false` and display still works.
+- Website pricing page now resolves the region server-side for anonymous and
+  signed-in visitors, shows country + currency selectors, persists an explicit
+  choice in a `SameSite=Lax` cookie and localStorage, and writes the account
+  preference for authenticated users.
+- Paystack market/currency capability is explicit: NG → NGN + USD (eligible
+  merchants), ZA → ZAR, GH → GHS, KE → KES + USD (eligible merchants). A USD
+  selection is a display-only indicative comparison where USD collection is
+  not configured for the merchant.
 
-### Credit pricing API
+### Verified exchange-rate display
 
-- Added `apps/api/src/modules/pricing/credit-pricing.service.ts` to load the
-  active `credit_price_books`, tiers and presets, validate them, and produce
-  public presentations and quotes.
-- Added:
-  - `GET /api/v1/pricing/credits?country=..&currency=..`
-  - `POST /api/v1/pricing/credits/quote`
-- Both endpoints return an empty catalogue / `503` when no active approved price
-  book exists. They never synthesize a price.
-- Added a last-known-good cache for display only; cached responses set
-  `checkoutAvailable: false`.
+- Added `apps/api/src/modules/pricing/verified-exchange-rate.service.ts`:
+  - source: `https://open.er-api.com/v6/latest/{BASE}`
+    (exchangerate-api.com open endpoint; includes provider and a timestamp);
+  - validates `result`, base currency, positive finite rate and a timestamp
+    that is not implausibly in the future;
+  - persists source/rate/timestamp/expiry in `exchange_rate_history`;
+  - stale policy: expired stored rate may be displayed with `isStale: true`;
+    no rate means no conversion display, never zero and never a hardcoded rate;
+  - `/exchange/rate`, `/exchange/latest` and `/exchange/convert` now use this
+    verified service and return `source`, `rateTimestamp`, `isStale` and
+    `isDisplayOnly: true`.
+- Checkout amounts are never recalculated from exchange rates. Subscription
+  checkout re-reads the published price and stores an immutable intent; credit
+  checkout stores a versioned quote snapshot in `credit_purchase_intents`.
 
-### Credit checkout and fulfillment
+### Plan allowances, tiers and model multipliers
 
-- `POST /api/v1/credits/purchase` now:
-  1. accepts only `quantity`, `currency`, optional `country`, and redirect URLs;
-  2. reloads the active price book and recomputes the quote server-side;
-  3. creates a Paystack transaction (no recurring plan code);
-  4. stores an immutable `credit_purchase_intents` snapshot (price book id,
-     pricing version, quantity, unit price, total).
-- `payments.service.ts` verifies `charge.success` webhooks, re-verifies the
-  transaction with Paystack, compares amount/currency, grants credits with the
-  idempotency key `credit_purchase:<intent-id>`, and only then marks the intent
-  paid.
-- Webhook event persistence now reuses an existing unprocessed event row, so a
-  handler retry does not fail on the provider/event uniqueness constraint.
-- Post-checkout redirects can be constrained with
-  `CHECKOUT_REDIRECT_ORIGINS` (comma-separated VEYRA-owned origins).
+- `GET /api/v1/pricing/plans` now returns per-offer `tier`,
+  `maxSessionSeconds`, `includedUsageSeconds`, `modelUsageMultipliers`,
+  `creditsPurchasable`, `priceVersion` and `pricingMode`
+  (`manual_regional_override` vs `automatic_conversion`), with 42703 fallbacks
+  for databases before migrations 0013/0019/0020.
+- Website plan cards display included usage, maximum single-session duration,
+  model multipliers and whether the price is manually configured or converted.
+- `recordCloudUsage` now enforces the per-session limit separately from the
+  period allowance, ignores client-supplied multipliers, and increments usage
+  atomically through `increment_subscription_usage` (migration 0021). A bounded
+  optimistic fallback fails closed when a race would overspend the allowance.
+  Added tests for accumulation, exhaustion, session limits and server-side
+  multipliers.
 
-### Atomic credit ledger
+### Administrator pricing control
 
-- Added `supabase/migrations/0018_credit_pricing_and_atomic_ledger.sql`:
-  - `credit_price_books`, `credit_price_tiers`, `credit_package_presets`;
-  - credit purchase intent snapshot columns;
-  - `grant_credits_atomic`, `reserve_credits_atomic`,
-    `settle_reservation_atomic`, `release_reservation_atomic`.
-- The SQL functions lock the credit account row (`for update`) and deduplicate on
-  the ledger/reservation idempotency key in one transaction.
-- `credits.service.ts` calls the RPCs when present and falls back to the legacy
-  path when the database has not received migration 0018 yet.
+- Existing admin endpoints for draft/create/publish/archive/update price books,
+  plan prices, plan allowances, exchange rates and audit history are preserved.
+- Added publication-time validation:
+  - `publishPriceBook` validates tiers/presets through `validateCreditPriceBook`
+    before any book is activated;
+  - `updatePlanPrice` validates weekly/monthly/annual relationships using
+    `validateSubscriptionOfferSet` before writing, and maps validation failures
+    to HTTP 400.
+- Added `POST /api/v1/admin/pricing/price-books/:id/preview`, which shows the
+  customer view (credit presets and published plan offers) for a selected
+  market from a draft book without activating it.
+- Fixed audit region to record the selected region instead of a currency code.
+- Website admin pricing page (`/admin/pricing`) provides forms for price books,
+  plan prices/allowances, a customer preview and the pricing audit trail. All
+  authorization is enforced server-side by `billing`/`admin` role.
+- Extended contracts and SDK with country resolution, allowance metadata,
+  billing country, cloud allowance and subscription usage paths/types.
 
-### Mode hardening
+### Contract repairs
 
-- `account_ai_modes` now treats a subscription as active only when its status is
-  active/trialing/grace period **and** `current_period_end` is in the future.
-- A read after expiry forces `subscription: false`, so the account must make a
-  fresh mode selection. Local and BYOK modes remain available independently of a
-  Cloud subscription.
+- Restored `GET /api/v1/usage/cloud-allowance` (removed by earlier uncommitted
+  work) with a `requestId`-bearing response shape matching the SDK/Website.
+  Desktop and Website both consume this authoritative allowance.
+- `GET /api/v1/usage` now always returns `requestId`.
+- `getStoredExchangeRate` no longer hides expired rows, making the stale-rate
+  policy reachable and auditable.
 
-### Regional pricing and admin price books (NEW)
+### Desktop integration
 
-- Added `supabase/migrations/0019_subscription_allowances_exchange_history_audit.sql`:
-  - `plans.max_session_seconds`, `plans.included_usage_seconds`,
-    `plans.model_usage_multipliers`, `plans.credits_purchasable`,
-    `plans.region_restricted`, `plans.available_regions`;
-  - `exchange_rate_history` table with rate, source, timestamp, expiry;
-  - `admin_pricing_audit` table for all commercial changes;
-  - `subscription_usage` table for per-period usage tracking;
-  - `payment_refunds` table for refund/reversal records.
-- Added `apps/api/src/modules/admin/price-book.service.ts`:
-  - `createPriceBook`, `publishPriceBook`, `archivePriceBook`, `updatePriceBook`;
-  - `updatePlanAllowance`, `updatePlanPrice`;
-  - `listPriceBooks`, `listPricingAudit`;
-  - `storeExchangeRate`, `getStoredExchangeRate`.
-- Added admin routes:
-  - `GET /api/v1/admin/pricing/price-books` (list, incl. drafts)
-  - `POST /api/v1/admin/pricing/price-books` (create draft)
-  - `POST /api/v1/admin/pricing/price-books/:id/publish`
-  - `POST /api/v1/admin/pricing/price-books/:id/archive`
-  - `PATCH /api/v1/admin/pricing/price-books/:id`
-  - `POST /api/v1/admin/pricing/plans/:planId/price`
-  - `POST /api/v1/admin/pricing/plans/:planId/allowance`
-  - `GET /api/v1/admin/pricing/audit`
-  - `POST /api/v1/admin/pricing/exchange-rates`
-  - `GET /api/v1/admin/pricing/exchange-rates/:baseCurrency/:targetCurrency`
-- All admin routes require `billing` or `admin` role; audit read also allows
-  `auditor`. All changes are recorded in `admin_pricing_audit`.
-
-### Usage metering
-
-- Added `apps/api/src/modules/subscriptions/usage-metering.service.ts`:
-  - `checkUsageEntitlement` - checks if a user can start a cloud AI session
-    under their plan allowance (max session duration, per-period usage,
-    model-specific multipliers)
-  - `recordCloudUsage` - records cloud AI usage against a subscription
-    allowance with atomic increment
-  - `getUsageState` - returns current usage state for a subscription period
-  - `getModelMultiplierBps` - returns model-specific usage multiplier in bps
-- Added `apps/api/src/modules/subscriptions/usage-metering.routes.ts`:
-  - `GET /api/v1/subscriptions/usage/entitlement` - check usage entitlement
-  - `POST /api/v1/subscriptions/usage/record` - record cloud AI usage
-  - `GET /api/v1/subscriptions/usage/state` - get current usage state
-- All usage metering routes require authenticated user access.
-
-### Exchange rate auto-fetch
-
-- Added `apps/api/src/modules/pricing/exchange-rate-fetch.service.ts`:
-  - `fetchAndStoreExchangeRates` - fetches rates from Frankfurter.app (ECB
-    data) and stores them in `exchange_rate_history`
-  - `getExchangeRateWithFallback` - returns best available rate (stored
-    non-expired, live fetch, or expired stored rate as fallback)
-  - Never uses unverified rates; never silently replaces valid prices with zero
-- Added routes:
-  - `POST /api/v1/pricing/rates/fetch` (admin only) - fetch and store rates
-  - `GET /api/v1/pricing/rates/:baseCurrency/:targetCurrency` - get rate with
-    fallback
-
-### Website
-
-- Pricing page now loads credit packages and quotes from the Platform:
-  quantity presets, a custom quantity input, tier table, live total and savings.
-- Checkout is disabled when the Platform returns a cached/unverified catalogue.
-- Added USD equivalent display next to local prices (presentation only;
-  checkout always charges in `plan.currency`).
-- Added a “Buy credits” entry point on the account credits page.
-- Typed website client and endpoint constants extended for credit pricing,
-  quoting and purchase.
-- Platform contracts and SDK extended with credit pricing/quote/purchase types
-  and paths.
+- `refreshAccount()` now uses `Promise.allSettled` so a missing optional
+  endpoint cannot break sign-in or profile updates.
+- Added authoritative allowance, subscription tier, billing region,
+  AI-mode and BYOK metadata to the account snapshot; added typed preload
+  contracts and a shared usage-mode validator.
+- Added `platform:set-ai-modes` (validated locally, written to the Platform).
+- Account UI displays tier, used/remaining allowance, renewal date, expiry
+  warnings, region and permitted mode combinations.
 
 ## Verification record
 
-Commands run on 2026-12-01:
+Commands run on 2026-12-01/02:
 
-- `npm --workspace apps/api run typecheck` — passed.
-- `npm --workspace packages/contracts run typecheck` — passed.
-- `npm --workspace packages/sdk run typecheck` — passed.
-- `npx tsc --noEmit` (website) — passed.
-- `npm run build` (website) — passed; `/pricing` built as a static page that
-  fetches live data at runtime.
-- `npx vitest run test/unit/pricing-catalogue.test.ts test/unit/credits.test.ts test/unit/payments.test.ts test/unit/ai-modes.test.ts test/unit/pricing-cache.test.ts` — 57 tests passed.
-- `npx vitest run test/unit/usage-metering.test.ts test/unit/exchange-rate-fetch.test.ts` — 17 tests passed.
-- Full `npm test` — 209/212 passed; 3 pre-existing failures unrelated to this
-  work (cloud-cost-limit, health).
+- Platform root `npm run typecheck` — passed (api, contracts, sdk).
+- Platform root `npm test` — **234/234** api tests passed; contracts/sdk have
+  no test files (`--passWithNoTests`).
+- Platform targeted suites: country resolution (10), verified exchange rates
+  (5), usage metering (17), pricing catalogue (12) — all passed.
+- Website `pnpm run typecheck`, `pnpm run lint`, `pnpm run test` — passed
+  (30 tests).
+- Website `pnpm run build` — passed; `/pricing` and `/admin/pricing` compile.
+- Desktop `npm run typecheck` — passed; `npm test` — **335/335** passed.
+- Platform `npm run lint` — **blocked by a pre-existing empty
+  `eslint.config.js`** (ESLint 9 refuses to lint with no configuration). This
+  was not introduced by this work.
 
 ## Not verified / blocked
 
-- Migration 0018, 0019, 0020 have **not** been applied to the remote Supabase
-  project. No production migration was run. The remote migration ledger
-  currently reports only `0001`–`0008` as recorded even though later tables
-  exist, so the history must be reconciled before any `supabase db push`.
+- No production migration was applied. Migrations 0017–0021 remain unapplied;
+  the remote migration ledger reportedly records only 0001–0008 while some
+  later tables exist. Reconcile before any `supabase db push`.
 - No active credit price book or published plan prices exist remotely, so the
-  pricing page currently shows empty catalogues by design.
-- Paystack remains in test/mock configuration. No live payment and no real
-  charge was made. `PAYMENT_PROVIDER` must be `paystack` with matching
-  `PAYSTACK_SECRET_KEY` / `PAYSTACK_WEBHOOK_SECRET` names to exercise the test
-  lifecycle.
-- Browser interaction verification (desktop/tablet/mobile) of the new credit
-  selector was limited to a production build; it still needs a real browser pass
-  against a running Platform with a populated test price book.
-- Desktop BYOK/local integration was reviewed but not changed in this pass.
-- Refunds, provider reconciliation for one-time credit purchases, and recurring
-  renewal/expiry lifecycle verification remain open.
+  pricing page shows empty catalogues by design.
+- Paystack remains in test/mock configuration; no live payment, real charge or
+  real test-mode Paystack checkout lifecycle was performed. Merchant currency
+  eligibility for USD must be confirmed in the Paystack dashboard.
+- No real Postgres was available to exercise `increment_subscription_usage`,
+  `grant_credits_atomic` or refund SQL functions.
+- Browser visual/responsive click-through (1440/1280/1024/768/390/360) and a
+  full authenticated end-to-end payment lifecycle remain incomplete.
+- Subscription reconciliation is still a stub; subscription refunds require
+  manual reconciliation; renewal/cancellation/expiry against Paystack is not
+  verified.

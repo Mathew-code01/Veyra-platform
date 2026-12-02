@@ -90,7 +90,7 @@ async function findActiveBook(
   return null;
 }
 
-async function loadBookConfig(
+export async function loadBookConfig(
   adminClient: ReturnType<typeof getSupabaseAdmin>,
   row: BookRow,
 ): Promise<CreditPriceBookConfig> {

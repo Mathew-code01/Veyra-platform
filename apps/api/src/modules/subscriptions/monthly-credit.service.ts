@@ -14,7 +14,7 @@
 import { getSupabaseAdmin } from '../../integrations/supabase/client.js';
 import { applyPlanAllowance } from '../credits/credits.service.js';
 
-export type BillingInterval = 'monthly' | 'yearly';
+export type BillingInterval = 'weekly' | 'monthly' | 'yearly';
 
 export interface PlanCreditConfig {
   planId: string;
@@ -247,6 +247,8 @@ export function getBillingCycle(
     periodEnd.setMonth(periodEnd.getMonth() + 1);
   } else if (billingInterval === 'yearly') {
     periodEnd.setFullYear(periodEnd.getFullYear() + 1);
+  } else if (billingInterval === 'weekly') {
+    periodEnd.setDate(periodEnd.getDate() + 7);
   }
 
   return { periodStart, periodEnd };

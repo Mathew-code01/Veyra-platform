@@ -12,6 +12,106 @@
  */
 
 import { getSupabaseAdmin } from '../../integrations/supabase/client.js';
+import {
+  PricingConfigurationError,
+  presentCreditBook,
+  validateCreditPriceBook,
+  validateSubscriptionOfferSet,
+  type CreditPriceBookConfig,
+} from '../pricing/pricing-catalogue.js';
+import { loadBookConfig } from '../pricing/credit-pricing.service.js';
+
+/**
+ * Validate a complete price book before it can be published. Publication must
+ * reject invalid commercial configuration rather than relying on read-time
+ * validation (which would silently hide the whole catalogue).
+ */
+async function assertPublishablePriceBook(
+  adminClient: ReturnType<typeof getSupabaseAdmin>,
+  priceBookId: string,
+): Promise<{ region: string; currency: string }> {
+  const { data: book, error } = await adminClient
+    .from('credit_price_books')
+    .select('id, region, currency, version, base_unit_price_cents, min_quantity, max_quantity, quantity_step')
+    .eq('id', priceBookId)
+    .single();
+  if (error || !book) throw new Error('Price book not found');
+
+  const { data: tiers, error: tierError } = await adminClient
+    .from('credit_price_tiers')
+    .select('min_quantity, max_quantity, unit_discount_bps, label')
+    .eq('price_book_id', priceBookId);
+  if (tierError) throw tierError;
+  const { data: presets, error: presetError } = await adminClient
+    .from('credit_package_presets')
+    .select('quantity, label, is_featured, sort_order')
+    .eq('price_book_id', priceBookId);
+  if (presetError) throw presetError;
+
+  const config: CreditPriceBookConfig = {
+    id: book.id,
+    region: book.region,
+    currency: book.currency,
+    version: book.version,
+    baseUnitPriceCents: book.base_unit_price_cents,
+    minQuantity: book.min_quantity,
+    maxQuantity: book.max_quantity,
+    quantityStep: book.quantity_step,
+    tiers: (tiers ?? []).map((t) => ({
+      minQuantity: t.min_quantity,
+      maxQuantity: t.max_quantity ?? null,
+      unitDiscountBps: t.unit_discount_bps,
+      label: t.label ?? undefined,
+    })),
+    presets: (presets ?? []).map((p) => ({
+      quantity: p.quantity,
+      label: p.label ?? undefined,
+      isFeatured: p.is_featured ?? false,
+      sortOrder: p.sort_order ?? 0,
+    })),
+  };
+  const validation = validateCreditPriceBook(config);
+  if (!validation.ok) {
+    throw new PricingConfigurationError('INVALID_CREDIT_TIER', validation.message);
+  }
+  return { region: book.region, currency: book.currency };
+}
+
+/**
+ * Enforce weekly/monthly/annual relationships for a plan before persisting a
+ * price change. The same tier (plan) and currency must be compared.
+ */
+async function assertValidPlanPriceChange(
+  adminClient: ReturnType<typeof getSupabaseAdmin>,
+  input: PlanPriceInput,
+): Promise<void> {
+  const { data: existing, error } = await adminClient
+    .from('plan_prices')
+    .select('billing_interval, price_cents, currency, is_active')
+    .eq('plan_id', input.planId)
+    .eq('currency', input.currency)
+    .eq('is_active', true);
+  if (error) throw error;
+
+  const offers = (existing ?? [])
+    .filter((row) => row.billing_interval !== input.billingInterval)
+    .map((row) => ({
+      interval: row.billing_interval as 'weekly' | 'monthly' | 'yearly',
+      amountCents: row.price_cents,
+      currency: row.currency,
+      isActive: row.is_active,
+    }));
+  offers.push({
+    interval: input.billingInterval,
+    amountCents: input.priceCents,
+    currency: input.currency,
+    isActive: input.isActive ?? true,
+  });
+  const validation = validateSubscriptionOfferSet(offers, { currency: input.currency });
+  if (!validation.ok) {
+    throw new PricingConfigurationError(validation.code, validation.message);
+  }
+}
 
 /**
  * Supported actions for audit trail.
@@ -86,6 +186,7 @@ type PlanPriceInput = {
   currency: string;
   providerPriceId?: string | null;
   isActive?: boolean;
+  region?: string;
 };
 
 /**
@@ -195,6 +296,9 @@ export async function publishPriceBook(
   adminUserId: string,
   priceBookId: string,
 ) {
+  // Reject invalid commercial configuration before any activation changes.
+  const validated = await assertPublishablePriceBook(adminClient, priceBookId);
+
   // Deactivate any other active book for the same region/currency
   const { data: book, error: bookError } = await adminClient
     .from('credit_price_books')
@@ -224,9 +328,9 @@ export async function publishPriceBook(
   if (error) throw error;
 
   await recordPricingAudit(adminClient, adminUserId, 'price_book_published', 'price_book', priceBookId, {
-    region: book.region,
-    currency: book.currency,
-    reason: 'Price book published and activated',
+    region: validated.region,
+    currency: validated.currency,
+    reason: 'Price book validated and published',
   });
 
   return { priceBookId: updated.id, version: updated.version, isActive: updated.is_active };
@@ -366,6 +470,9 @@ export async function updatePlanPrice(
 
   if (!plan) throw new Error('Cloud plan not found');
 
+  // Reject prices that break weekly/monthly/annual relationships before write.
+  await assertValidPlanPriceChange(adminClient, input);
+
   const existingPrice = await adminClient
     .from('plan_prices')
     .select('id, price_cents, currency, billing_interval, is_active, provider_price_id')
@@ -410,7 +517,7 @@ export async function updatePlanPrice(
   }
 
   await recordPricingAudit(adminClient, adminUserId, 'plan_price_updated', 'plan_price', result.id, {
-    region: plan.currency,
+    region: input.region ?? undefined,
     currency: input.currency,
     previousValue,
     newValue: input,
@@ -568,7 +675,6 @@ export async function getStoredExchangeRate(
     .select('rate, source, fetched_at, expires_at')
     .eq('base_currency', baseCurrency.toUpperCase())
     .eq('target_currency', targetCurrency.toUpperCase())
-    .gt('expires_at', new Date().toISOString())
     .order('fetched_at', { ascending: false })
     .limit(1)
     .maybeSingle();
@@ -576,11 +682,118 @@ export async function getStoredExchangeRate(
   if (error) throw error;
   if (!data) return null;
 
+  // Do not filter expired rows here: callers apply a stale-rate policy and
+  // need the timestamp/expiry to label the rate as expired. Ordering by
+  // fetched_at means a newer valid rate wins over an older stale one.
   return {
     rate: Number(data.rate),
     source: data.source,
     fetchedAt: data.fetched_at,
     expiresAt: data.expires_at,
-    isExpired: new Date(data.expires_at) < new Date(),
+    isExpired: new Date(data.expires_at).getTime() <= Date.now(),
+  };
+}
+
+/**
+ * Preview exactly what a customer in a selected market would see for a
+ * DRAFT price book. This never activates the book and never changes a
+ * published catalogue or an existing checkout intent.
+ */
+export async function previewPriceBook(
+  adminClient: ReturnType<typeof getSupabaseAdmin>,
+  priceBookId: string,
+  country: string,
+  currency: string,
+) {
+  const { data: book, error } = await adminClient
+    .from('credit_price_books')
+    .select('id, region, currency, version, base_unit_price_cents, min_quantity, max_quantity, quantity_step, is_active, effective_at, expires_at')
+    .eq('id', priceBookId)
+    .single();
+  if (error || !book) throw new Error('Price book not found');
+
+  const config = await loadBookConfig(adminClient, book as never);
+  const validation = validateCreditPriceBook(config);
+  if (!validation.ok) {
+    return {
+      isPreview: true,
+      valid: false,
+      reason: validation.message,
+      priceBookId,
+      country: country.toUpperCase(),
+      currency: currency.toUpperCase(),
+      priceBook: null,
+      plans: [],
+    };
+  }
+
+  const presented = presentCreditBook(config);
+
+  // Published plan offers for the selected market. Allowance columns are
+  // optional until migration 0019 is applied.
+  const { data: plans, error: plansError } = await adminClient
+    .from('plans')
+    .select('id, name, family, max_session_seconds, included_usage_seconds, model_usage_multipliers, credits_purchasable')
+    .eq('is_active', true)
+    .eq('family', 'cloud');
+  if (plansError) throw plansError;
+
+  let prices: Array<Record<string, any>> = [];
+  const { data: priceRows, error: priceError } = await adminClient
+    .from('plan_prices')
+    .select('plan_id, price_cents, currency, billing_interval, is_active, manual_regional_override')
+    .eq('currency', currency.toUpperCase())
+    .eq('is_active', true)
+    .gt('price_cents', 0);
+  if (priceError?.code === '42703' || String(priceError?.message ?? '').includes('manual_regional_override')) {
+    const fallback = await adminClient
+      .from('plan_prices')
+      .select('plan_id, price_cents, currency, billing_interval, is_active')
+      .eq('currency', currency.toUpperCase())
+      .eq('is_active', true)
+      .gt('price_cents', 0);
+    if (fallback.error) throw fallback.error;
+    prices = (fallback.data ?? []) as Array<Record<string, any>>;
+  } else if (priceError) {
+    throw priceError;
+  } else {
+    prices = (priceRows ?? []) as Array<Record<string, any>>;
+  }
+
+  const priceMap = new Map<string, Array<Record<string, any>>>();
+  for (const price of prices) {
+    const list = priceMap.get(String(price.plan_id)) ?? [];
+    list.push(price);
+    priceMap.set(String(price.plan_id), list);
+  }
+
+  const offers = (plans ?? []).flatMap((plan) =>
+    (priceMap.get(plan.id) ?? []).map((price) => ({
+      planId: plan.id,
+      planName: plan.name,
+      tier: plan.name,
+      billingInterval: price.billing_interval,
+      currency: price.currency,
+      amountCents: price.price_cents,
+      maxSessionSeconds: plan.max_session_seconds ?? null,
+      includedUsageSeconds: plan.included_usage_seconds ?? null,
+      modelUsageMultipliers: plan.model_usage_multipliers ?? null,
+      creditsPurchasable: plan.credits_purchasable ?? true,
+      pricingMode: price.manual_regional_override === false ? 'automatic_conversion' : 'manual_regional_override',
+    })),
+  );
+
+  return {
+    isPreview: true,
+    valid: true,
+    priceBookId,
+    priceBookVersion: book.version,
+    isActiveBook: book.is_active,
+    country: country.toUpperCase(),
+    currency: currency.toUpperCase(),
+    effectiveAt: book.effective_at ?? null,
+    expiresAt: book.expires_at ?? null,
+    priceBook: presented,
+    plans: offers,
   };
 }

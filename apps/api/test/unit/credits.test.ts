@@ -9,9 +9,10 @@ import {
 } from '../../src/modules/credits/credits.service.js';
 
 // Mock Supabase admin client
-function mockAdminClient() {
+function mockAdminClient(reservationOwner?: string) {
   let balance = 0;
   let accountExists = false;
+  let reservationFilters: Array<[string, unknown]> = [];
 
   return {
     from: vi.fn().mockImplementation((table: string) => {
@@ -47,12 +48,25 @@ function mockAdminClient() {
         return { insert: vi.fn().mockResolvedValue({ error: null }) };
       }
       if (table === 'usage_reservations') {
-        return {
-          select: vi.fn().mockReturnThis(),
-          eq: vi.fn().mockReturnThis(),
-          single: vi.fn().mockResolvedValue({ data: null, error: { code: 'PGRST116' } }),
-          insert: vi.fn().mockResolvedValue({ data: { id: 'res-1' }, error: null }),
-        };
+        const query: Record<string, any> = {};
+        query.select = vi.fn(() => {
+          reservationFilters = [];
+          return query;
+        });
+        query.eq = vi.fn((column: string, value: unknown) => {
+          reservationFilters.push([column, value]);
+          return query;
+        });
+        query.single = vi.fn(() => {
+          const requestedOwner = reservationFilters.find(([column]) => column === 'user_id')?.[1];
+          const ownedByCaller = reservationOwner && requestedOwner === reservationOwner;
+          return Promise.resolve({
+            data: ownedByCaller ? { id: 'res-1', user_id: reservationOwner, status: 'pending', amount_cents: 50, credit_account_id: 'ca-1' } : null,
+            error: ownedByCaller ? null : { code: 'PGRST116' },
+          });
+        });
+        query.insert = vi.fn().mockResolvedValue({ data: { id: 'res-1' }, error: null });
+        return query;
       }
       if (table === 'usage_records') {
         return { insert: vi.fn().mockResolvedValue({ error: null }) };
@@ -118,18 +132,30 @@ describe('reserveCredits', () => {
 describe('settleReservation', () => {
   it('returns not found for unknown reservation', async () => {
     const adminClient = mockAdminClient();
-    const result = await settleReservation(adminClient as any, 'res-unknown');
+    const result = await settleReservation(adminClient as any, 'res-unknown', 'user-1');
     expect(result.ok).toBe(false);
     expect(result.error).toBe('Reservation not found');
+  });
+
+  it('does not settle another user\'s reservation', async () => {
+    const adminClient = mockAdminClient('owner-user');
+    const result = await settleReservation(adminClient as any, 'res-1', 'attacker-user');
+    expect(result).toEqual({ ok: false, error: 'Reservation not found' });
   });
 });
 
 describe('releaseReservation', () => {
   it('returns not found for unknown reservation', async () => {
     const adminClient = mockAdminClient();
-    const result = await releaseReservation(adminClient as any, 'res-unknown');
+    const result = await releaseReservation(adminClient as any, 'res-unknown', 'user-1');
     expect(result.ok).toBe(false);
     expect(result.error).toBe('Reservation not found');
+  });
+
+  it('does not release another user\'s reservation', async () => {
+    const adminClient = mockAdminClient('owner-user');
+    const result = await releaseReservation(adminClient as any, 'res-1', 'attacker-user');
+    expect(result).toEqual({ ok: false, error: 'Reservation not found' });
   });
 });
 

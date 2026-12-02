@@ -229,7 +229,7 @@ export class PaystackProvider {
   async createSubscription(params: {
     customerId: string;
     priceId: string;
-    billingInterval: 'monthly' | 'yearly';
+    billingInterval: 'weekly' | 'monthly' | 'yearly';
     paymentMethodId?: string;
     trialEnd?: Date;
   }): Promise<{
@@ -309,18 +309,42 @@ export class PaystackProvider {
   // Webhook verification
   // -----------------------------------------------------------------------
 
-  verifyWebhookSignature(payload: string, signature: string): boolean {
+  verifyWebhookSignature(payload: string | Buffer, signature: string, nowSeconds = Math.floor(Date.now() / 1000)): boolean {
     if (!signature || !this.webhookSecret) {
       return false;
     }
 
-    const expected = crypto
-      .createHmac('sha512', this.webhookSecret)
-      .update(payload)
-      .digest('hex');
+    // Current Paystack signing scheme: Paystack-Signature: t=<unix>,v1=<key-id>:<hex>.
+    // Keep accepting x-paystack-signature while an account is migrating its webhook secret.
+    if (signature.includes('t=') || signature.includes('v1=')) {
+      let timestamp: string | undefined;
+      const signatures: string[] = [];
+      for (const field of signature.split(',')) {
+        const separator = field.indexOf('=');
+        if (separator < 0) continue;
+        const name = field.slice(0, separator).trim();
+        const value = field.slice(separator + 1).trim();
+        if (name === 't') {
+          if (timestamp !== undefined || !/^\d+$/.test(value)) return false;
+          timestamp = value;
+        } else if (name === 'v1') {
+          const colon = value.indexOf(':');
+          if (colon > 0) signatures.push(value.slice(colon + 1));
+        }
+      }
+      if (timestamp === undefined || signatures.length === 0 || Math.abs(nowSeconds - Number(timestamp)) > 300) return false;
+      const expected = crypto.createHmac('sha512', this.webhookSecret)
+        .update(`${timestamp}.`).update(payload).digest();
+      return signatures.some((candidate) => {
+        if (!/^[0-9a-f]{128}$/.test(candidate)) return false;
+        return crypto.timingSafeEqual(expected, Buffer.from(candidate, 'hex'));
+      });
+    }
 
-    // Constant-time comparison to prevent timing attacks
-    return timingSafeEqual(expected, signature);
+    // Legacy x-paystack-signature is HMAC-SHA512 over the raw body without a timestamp.
+    if (!/^[0-9a-f]{128}$/.test(signature)) return false;
+    const expected = crypto.createHmac('sha512', this.webhookSecret).update(payload).digest();
+    return crypto.timingSafeEqual(expected, Buffer.from(signature, 'hex'));
   }
 
   async constructWebhookEvent(payload: string, signature: string): Promise<{
@@ -370,22 +394,6 @@ export class PaystackProvider {
 }
 
 /**
- * Constant-time string comparison to prevent timing attacks.
- */
-function timingSafeEqual(a: string, b: string): boolean {
-  if (a.length !== b.length) {
-    return false;
-  }
-
-  let result = 0;
-  for (let i = 0; i < a.length; i++) {
-    result |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  }
-
-  return result === 0;
-}
-
-/**
  * Create a payment provider based on configuration.
  * Supports 'mock' (for tests) and 'paystack' (production).
  */
@@ -420,7 +428,7 @@ export function createPaymentProvider(
   createSubscription: (params: {
     customerId: string;
     priceId: string;
-    billingInterval: 'monthly' | 'yearly';
+    billingInterval: 'weekly' | 'monthly' | 'yearly';
     paymentMethodId?: string;
     trialEnd?: Date;
   }) => Promise<{
@@ -432,7 +440,7 @@ export function createPaymentProvider(
   }>;
   cancelSubscription: (subscriptionId: string, atPeriodEnd?: boolean) => Promise<{ status: string }>;
   reactivateSubscription: (subscriptionId: string) => Promise<{ status: string }>;
-  verifyWebhookSignature: (payload: string, signature: string) => boolean;
+  verifyWebhookSignature: (payload: string | Buffer, signature: string, nowSeconds?: number) => boolean;
   constructWebhookEvent: (payload: string, signature: string) => Promise<{
     id: string;
     type: string;

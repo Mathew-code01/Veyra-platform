@@ -51,6 +51,13 @@ export interface CountryPlanPricing {
     amountCents: number;
     billingInterval: 'weekly' | 'monthly' | 'yearly';
     isAvailable: boolean;
+    tier: string;
+    maxSessionSeconds: number | null;
+    includedUsageSeconds: number | null;
+    modelUsageMultipliers: Record<string, number> | null;
+    creditsPurchasable: boolean;
+    priceVersion: string | null;
+    pricingMode: 'manual_regional_override' | 'automatic_conversion';
   }>;
 }
 
@@ -147,20 +154,37 @@ export async function getPlanPricingByCountry(
     throw new Error(`Currency ${currency} not supported for country ${country}`);
   }
 
-  // Get all active plans with their prices
+  // Get all active plans with their prices. Allowance columns come from
+  // migration 0019; fall back when that migration is not yet applied.
+  const planColumns = (withAllowances: boolean) =>
+    `id, name, family, description, device_limit, features${withAllowances
+      ? ', max_session_seconds, included_usage_seconds, model_usage_multipliers, credits_purchasable, region_restricted, available_regions'
+      : ''}`;
+
+  type PlanRow = {
+    id: string;
+    name: string;
+    family: string;
+    description: string | null;
+    max_session_seconds?: number | null;
+    included_usage_seconds?: number | null;
+    model_usage_multipliers?: Record<string, number> | null;
+    credits_purchasable?: boolean | null;
+  };
+
   let { data: plans, error } = await adminClient
     .from('plans')
-    .select('id, name, family, description, device_limit, features')
+    .select(planColumns(true))
     .eq('is_active', true)
     .eq('is_dev_fixture', false)
     .eq('family', 'cloud')
     .eq('is_published', true);
 
-  if (error && (error.code === '42703' || String(error.message).includes('is_published'))) {
-    // Graceful fallback if migration 0013 (is_published column) is not yet applied
+  if (error && (error.code === '42703' || String(error.message).includes('is_published') || String(error.message).includes('max_session_seconds'))) {
+    // Graceful fallback for databases before migrations 0013/0019.
     const fallbackPlans = await adminClient
       .from('plans')
-      .select('id, name, family, description, device_limit, features')
+      .select(planColumns(false))
       .eq('is_active', true)
       .eq('is_dev_fixture', false)
       .eq('family', 'cloud');
@@ -175,29 +199,48 @@ export async function getPlanPricingByCountry(
   // USD is never converted from a regional amount; every offer carries its own
   // currency, and checkout always uses the listed currency.
   const allowUsd = getCurrencyConfig(country, 'USD') !== null && currency.toUpperCase() !== 'USD';
-  const { data: planPrices, error: priceError } = await adminClient
+  let priceQuery = adminClient
     .from('plan_prices')
-    .select('plan_id, price_cents, currency, billing_interval, is_active')
+    .select('plan_id, price_cents, currency, billing_interval, is_active, updated_at, manual_regional_override')
     .in('currency', allowUsd ? [...new Set([currency, 'USD'])] : [currency])
     .eq('is_active', true)
     .gt('price_cents', 0);
+  type PriceRow = {
+    plan_id: string;
+    price_cents: number;
+    currency: string;
+    billing_interval: string;
+    is_active: boolean;
+    updated_at?: string | null;
+    manual_regional_override?: boolean | null;
+  };
 
-  if (priceError) throw priceError;
+  let priceRows: PriceRow[] | null = null;
+  const { data: initialPrices, error: priceError } = await priceQuery;
+  if (priceError && (priceError.code === '42703' || String(priceError.message).includes('manual_regional_override'))) {
+    const fallback = await adminClient
+      .from('plan_prices')
+      .select('plan_id, price_cents, currency, billing_interval, is_active')
+      .in('currency', allowUsd ? [...new Set([currency, 'USD'])] : [currency])
+      .eq('is_active', true)
+      .gt('price_cents', 0);
+    if (fallback.error) throw fallback.error;
+    priceRows = (fallback.data ?? []) as PriceRow[];
+  } else if (priceError) {
+    throw priceError;
+  } else {
+    priceRows = (initialPrices ?? []) as PriceRow[];
+  }
 
-  // Build a map of plan_id -> price
-  const priceMap = new Map<string, Array<{ price_cents: number; currency: string; billing_interval: string; is_active: boolean }>>();
-  (planPrices ?? []).forEach((p) => {
+  const priceMap = new Map<string, PriceRow[]>();
+  (priceRows ?? []).forEach((p) => {
     const entries = priceMap.get(p.plan_id) ?? [];
-    entries.push({
-      price_cents: p.price_cents,
-      currency: p.currency,
-      billing_interval: p.billing_interval,
-      is_active: p.is_active,
-    });
+    entries.push(p);
     priceMap.set(p.plan_id, entries);
   });
 
-  const planList = (plans ?? []).flatMap((p) => {
+  const planList = ((plans ?? []) as unknown as PlanRow[]).flatMap((p) => {
+    const plan = p;
     return (priceMap.get(p.id) ?? [])
       .filter((price) => price.is_active && price.price_cents > 0)
       .map((price) => ({
@@ -209,6 +252,13 @@ export async function getPlanPricingByCountry(
         amountCents: price.price_cents,
         billingInterval: price.billing_interval as 'weekly' | 'monthly' | 'yearly',
         isAvailable: true,
+        tier: p.name,
+        maxSessionSeconds: plan.max_session_seconds ?? null,
+        includedUsageSeconds: plan.included_usage_seconds ?? null,
+        modelUsageMultipliers: plan.model_usage_multipliers ?? null,
+        creditsPurchasable: plan.credits_purchasable ?? true,
+        priceVersion: price.updated_at ?? null,
+        pricingMode: price.manual_regional_override === false ? 'automatic_conversion' as const : 'manual_regional_override' as const,
       }));
   });
 

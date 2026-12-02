@@ -4,7 +4,6 @@ import {
   getSupportedCountryCurrencies,
   getCurrenciesForCountry,
   getCurrencyConfig,
-  detectCountry,
   getPlanPricingByCountry,
   getLastKnownGoodPlanPricing,
 } from './country-pricing.service.js';
@@ -14,8 +13,71 @@ import {
   quoteCreditPurchaseFromDb,
 } from './credit-pricing.service.js';
 import { authenticateUser } from '../auth/auth.service.js';
+import {
+  defaultBillingCountry,
+  extractGeoCountry,
+  geoHeadersAreTrusted,
+  normalizeCountryCode,
+  resolveBillingCountry,
+} from './country-resolution.service.js';
+
+/** Read the persisted billing country for an authenticated user, if available. */
+async function readAccountCountry(
+  adminClient: ReturnType<typeof getSupabaseAdmin>,
+  userId: string,
+): Promise<string | null> {
+  try {
+    const { data, error } = await adminClient
+      .from('profiles')
+      .select('billing_country')
+      .eq('id', userId)
+      .maybeSingle();
+    if (error && error.code !== '42703') return null;
+    if (!error && data) return normalizeCountryCode((data as { billing_country?: unknown }).billing_country);
+  } catch {
+    // Migration 0021 may not be applied yet; account country is optional.
+  }
+  return null;
+}
 
 const pricingPlugin: FastifyPluginAsync = async (fastify) => {
+  // --- Resolve billing country for anonymous AND authenticated visitors ---
+  fastify.get(
+    '/resolve',
+    async (request, reply) => {
+      const requestId = request.id ?? 'unknown';
+      const query = request.query as { country?: unknown } | undefined;
+      const explicitCountry = normalizeCountryCode(query?.country);
+
+      // Only trust edge headers when deployment opts in behind a trusted proxy.
+      const geoCountry = extractGeoCountry(
+        request.headers as Record<string, unknown>,
+        geoHeadersAreTrusted(),
+      );
+
+      let accountCountry: string | null = null;
+      const authHeader = request.headers.authorization;
+      if (authHeader?.startsWith('Bearer ')) {
+        const user = await authenticateUser(authHeader.substring(7));
+        if (user) accountCountry = await readAccountCountry(getSupabaseAdmin(), user.id);
+      }
+
+      const resolution = resolveBillingCountry({
+        explicitCountry,
+        accountCountry,
+        geoCountry,
+        defaultCountry: defaultBillingCountry(),
+      });
+
+      return reply.send({
+        ok: true,
+        requestId,
+        ...resolution,
+        trustGeoHeaders: geoHeadersAreTrusted(),
+      });
+    }
+  );
+
   // --- Get supported country-currency combinations ---
   fastify.get(
     '/countries',
@@ -305,33 +367,29 @@ const pricingPlugin: FastifyPluginAsync = async (fastify) => {
         });
       }
 
-      // Check for geolocation header (set by proxy/CDN)
-      const geoCountry = (request.headers['cf-ipcountry'] as string) ||
-        (request.headers['x-vercel-ip-country'] as string) ||
-        undefined;
-
-      // For now, default to NG (Nigeria) since Paystack is a Nigerian provider
-      // User preference would be stored in their profile in a future phase
-      const { country: detectedCountry, detectedBy } = detectCountry(
-        undefined,
+      const query = request.query as { country?: unknown } | undefined;
+      const explicitCountry = normalizeCountryCode(query?.country);
+      const geoCountry = extractGeoCountry(
+        request.headers as Record<string, unknown>,
+        geoHeadersAreTrusted(),
+      );
+      const accountCountry = await readAccountCountry(getSupabaseAdmin(), user.id);
+      const resolution = resolveBillingCountry({
+        explicitCountry,
+        accountCountry,
         geoCountry,
-        'NG',
-      );
-
-      // Get currency config for detected country (first supported currency)
-      const currencies = getCurrenciesForCountry(detectedCountry);
-      const primaryCurrency = currencies[0]?.currency ?? 'USD';
-      const currencyConfig = getCurrenciesForCountry(detectedCountry).find(
-        (c) => c.currency === primaryCurrency,
-      );
+        defaultCountry: defaultBillingCountry(),
+      });
 
       return reply.send({
         ok: true,
         requestId,
-        country: detectedCountry,
-        currency: primaryCurrency,
-        currencySymbol: currencyConfig?.currencySymbol ?? '$',
-        detectedBy,
+        country: resolution.country,
+        currency: resolution.currency ?? 'USD',
+        currencySymbol: resolution.currencySymbol ?? '$',
+        detectedBy: resolution.detectedBy,
+        isSupported: resolution.isSupported,
+        availableCurrencies: resolution.availableCurrencies,
       });
     }
   );

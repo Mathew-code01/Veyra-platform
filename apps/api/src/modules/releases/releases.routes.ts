@@ -1,5 +1,4 @@
 import type { FastifyPluginAsync } from 'fastify';
-import { z } from 'zod';
 import {
   ReleaseCheckRequestSchema,
 } from '../../../../../packages/contracts/src/index.ts';
@@ -10,6 +9,7 @@ import {
   listReleases,
 } from './releases.service.js';
 import { authenticateUser } from '../auth/auth.service.js';
+import { hasAdminRole } from '../admin/admin.service.js';
 
 const releasesPlugin: FastifyPluginAsync = async (fastify) => {
   // --- Check for update ---
@@ -18,15 +18,8 @@ const releasesPlugin: FastifyPluginAsync = async (fastify) => {
     async (request, reply) => {
       const requestId = request.id ?? 'unknown';
 
-      let body: z.infer<typeof ReleaseCheckRequestSchema>;
-      try {
-        body = z.object({
-          platform: z.enum(['windows', 'macos', 'linux']),
-          architecture: z.enum(['x64', 'arm64']),
-          currentVersion: z.string(),
-          channel: z.string().default('stable'),
-        }).parse(request.body);
-      } catch {
+      const parsedBody = ReleaseCheckRequestSchema.safeParse(request.body);
+      if (!parsedBody.success) {
         return reply.status(400).send({
           ok: false,
           requestId,
@@ -37,6 +30,7 @@ const releasesPlugin: FastifyPluginAsync = async (fastify) => {
           },
         });
       }
+      const body = parsedBody.data;
 
       const authHeader = request.headers.authorization;
       if (!authHeader || !authHeader.startsWith('Bearer ')) {
@@ -72,6 +66,7 @@ const releasesPlugin: FastifyPluginAsync = async (fastify) => {
           architecture: body.architecture,
           currentVersion: body.currentVersion,
           channel: body.channel,
+          userId: user.id,
         });
 
         return reply.send({
@@ -188,6 +183,17 @@ const releasesPlugin: FastifyPluginAsync = async (fastify) => {
 
       try {
         const adminClient = getSupabaseAdmin();
+        if (!(await hasAdminRole(adminClient, user.id, 'admin'))) {
+          return reply.status(403).send({
+            ok: false,
+            requestId,
+            error: {
+              code: 'FORBIDDEN',
+              message: 'Admin access required.',
+              status: 403,
+            },
+          });
+        }
         const result = await listReleases(adminClient);
 
         return reply.send({

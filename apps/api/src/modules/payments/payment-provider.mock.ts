@@ -46,7 +46,7 @@ export class MockPaymentProvider {
   async createSubscription(params: {
     customerId: string;
     priceId: string;
-    billingInterval: 'monthly' | 'yearly';
+    billingInterval: 'weekly' | 'monthly' | 'yearly';
     paymentMethodId?: string;
     trialEnd?: Date;
   }): Promise<{
@@ -101,7 +101,7 @@ export class MockPaymentProvider {
     return { status: sub.status };
   }
 
-  verifyWebhookSignature(_payload: string, _signature: string): boolean {
+  verifyWebhookSignature(_payload: string | Buffer, _signature: string, _nowSeconds?: number): boolean {
     // Mock: accept any signature for test webhooks
     return true;
   }

@@ -188,6 +188,10 @@ export async function recordCloudUsage(
   adminClient: ReturnType<typeof getSupabaseAdmin>,
   input: UsageRecordInput,
 ): Promise<{ ok: boolean; error?: string; usedSeconds?: number; remainingSeconds?: number | null }> {
+  if (!Number.isFinite(input.sessionSeconds) || input.sessionSeconds <= 0) {
+    return { ok: false, error: 'INVALID_SESSION_SECONDS' };
+  }
+
   const { data: subscription, error: subError } = await adminClient
     .from('subscriptions')
     .select(`
@@ -195,6 +199,7 @@ export async function recordCloudUsage(
       current_period_start,
       current_period_end,
       plans(
+        max_session_seconds,
         included_usage_seconds,
         model_usage_multipliers
       )
@@ -208,62 +213,105 @@ export async function recordCloudUsage(
   if (!subscription) {
     return { ok: false, error: 'No active subscription for this user' };
   }
+  if (new Date(subscription.current_period_end).getTime() <= Date.now()) {
+    return { ok: false, error: 'Subscription period has expired' };
+  }
 
   const plan = Array.isArray(subscription.plans) ? subscription.plans[0] : subscription.plans;
+  const maxSessionSeconds = plan?.max_session_seconds ?? null;
   const includedUsageSeconds = plan?.included_usage_seconds ?? null;
   const modelUsageMultipliers = plan?.model_usage_multipliers as Record<string, number> | null;
+
+  // Enforce the per-session limit independently of the per-period allowance.
+  // Never accept a client-supplied multiplier as authority.
+  if (maxSessionSeconds !== null && input.sessionSeconds > maxSessionSeconds) {
+    return { ok: false, error: 'SESSION_DURATION_EXCEEDS_PLAN_LIMIT' };
+  }
+  if (includedUsageSeconds === null || includedUsageSeconds <= 0) {
+    return { ok: false, error: 'PLAN_USAGE_NOT_CONFIGURED' };
+  }
   const modelMultiplierBps = getModelMultiplierBps(modelUsageMultipliers, input.modelId);
+  const allowanceSeconds = Math.ceil((input.sessionSeconds * modelMultiplierBps) / 10_000);
 
-  // Convert session seconds to allowance seconds using the model multiplier.
-  // Round up so we never undercharge allowance.
-  const allowanceSeconds = Math.ceil(
-    (input.sessionSeconds * modelMultiplierBps) / 10_000,
-  );
+  // Preferred path: database RPC locks the subscription row, increments and
+  // enforces the allowance in one transaction (migration 0021).
+  let rpcResult: unknown = null;
+  let rpcError: { code?: string; message?: string } | null = null;
+  try {
+    const response = await adminClient.rpc('increment_subscription_usage', {
+      p_user_id: input.userId,
+      p_subscription_id: input.subscriptionId,
+      p_allowance_seconds: includedUsageSeconds,
+      p_model_multiplier_bps: modelMultiplierBps,
+      p_session_seconds: input.sessionSeconds,
+    });
+    rpcResult = response.data;
+    rpcError = response.error;
+  } catch (err) {
+    rpcError = err as { code?: string; message?: string };
+  }
+  if (!rpcError && rpcResult) {
+    const rows = Array.isArray(rpcResult) ? rpcResult : [rpcResult];
+    const row = rows[0] as { used_seconds?: number; remaining_seconds?: number } | undefined;
+    return {
+      ok: true,
+      usedSeconds: Number(row?.used_seconds ?? allowanceSeconds),
+      remainingSeconds: row?.remaining_seconds === undefined || row?.remaining_seconds === null
+        ? null
+        : Number(row.remaining_seconds),
+    };
+  }
+  if (rpcError && !isMissingRpc(rpcError)) throw rpcError;
 
+  // Fallback for databases without 0021: bounded optimistic retry. A race
+  // fails closed rather than silently overspending the allowance.
   const periodStart = subscription.current_period_start;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const { data: current, error: readError } = await adminClient
+      .from('subscription_usage')
+      .select('used_seconds, sessions_count')
+      .eq('user_id', input.userId)
+      .eq('subscription_id', input.subscriptionId)
+      .eq('period_start', periodStart)
+      .maybeSingle();
+    if (readError) throw readError;
 
-  // Atomically increment usage using Supabase's atomic increment
-  const { error: updateError } = await adminClient
-    .from('subscription_usage')
-    .upsert(
-      {
-        user_id: input.userId,
-        subscription_id: input.subscriptionId,
-        period_start: periodStart,
-        period_end: subscription.current_period_end,
-        used_seconds: allowanceSeconds,
-        sessions_count: 1,
-        updated_at: new Date().toISOString(),
-      },
-      { onConflict: 'user_id, subscription_id, period_start' },
-    )
-    .select()
-    .maybeSingle();
+    const used = Number(current?.used_seconds ?? 0);
+    if (used + allowanceSeconds > includedUsageSeconds) {
+      return { ok: false, error: 'USAGE_ALLOWANCE_EXCEEDED', usedSeconds: used, remainingSeconds: 0 };
+    }
 
-  if (updateError) throw updateError;
+    const { error: writeError } = await adminClient
+      .from('subscription_usage')
+      .upsert(
+        {
+          user_id: input.userId,
+          subscription_id: input.subscriptionId,
+          period_start: periodStart,
+          period_end: subscription.current_period_end,
+          used_seconds: used + allowanceSeconds,
+          sessions_count: Number(current?.sessions_count ?? 0) + 1,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'user_id, subscription_id, period_start' },
+      );
+    if (!writeError) {
+      const total = used + allowanceSeconds;
+      return {
+        ok: true,
+        usedSeconds: total,
+        remainingSeconds: Math.max(0, includedUsageSeconds - total),
+      };
+    }
+    if (attempt === 2) throw writeError;
+  }
+  return { ok: false, error: 'USAGE_CONFLICT' };
+}
 
-  // Supabase upsert with onConflict doesn't atomically increment; we need to
-  // read-modify-write. Use a second query to get the actual current value.
-  const { data: currentUsage, error: readError } = await adminClient
-    .from('subscription_usage')
-    .select('used_seconds, sessions_count')
-    .eq('user_id', input.userId)
-    .eq('subscription_id', input.subscriptionId)
-    .eq('period_start', periodStart)
-    .single();
-
-  if (readError) throw readError;
-
-  const totalUsed = currentUsage.used_seconds;
-  const remaining = includedUsageSeconds !== null
-    ? Math.max(0, includedUsageSeconds - totalUsed)
-    : null;
-
-  return {
-    ok: true,
-    usedSeconds: totalUsed,
-    remainingSeconds: remaining,
-  };
+function isMissingRpc(error: { code?: string; message?: string }): boolean {
+  const message = String(error.message ?? '');
+  return error.code === 'PGRST202' || error.code === '42883' ||
+    message.includes('increment_subscription_usage') || message.includes('rpc is not a function');
 }
 
 /**

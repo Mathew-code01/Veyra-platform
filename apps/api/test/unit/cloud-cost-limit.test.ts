@@ -11,8 +11,8 @@ function clientWith(costs: number[], limit: number | null) {
           in: vi.fn().mockReturnThis(),
           single: vi.fn().mockResolvedValue({
             data: {
-              current_period_start: '2026-11-01T00:00:00.000Z',
-              current_period_end: '2026-12-01T00:00:00.000Z',
+              current_period_start: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString(),
+              current_period_end: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
               plans: { cloud_ai_monthly_cost_limit_cents: limit },
             },
             error: null,

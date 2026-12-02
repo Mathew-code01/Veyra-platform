@@ -17,6 +17,7 @@ import {
   hasAdminRole,
 } from './account.service.js';
 import { authenticateUser } from '../auth/auth.service.js';
+import { normalizeCountryCode } from '../pricing/country-resolution.service.js';
 
 const accountPlugin: FastifyPluginAsync = async (fastify) => {
   // --- Get account status ---
@@ -473,6 +474,70 @@ const accountPlugin: FastifyPluginAsync = async (fastify) => {
             message: 'An unexpected error occurred while requesting account export.',
             status: 500,
           },
+        });
+      }
+    }
+  );
+
+  // --- Persist the customer's explicitly selected billing country ---
+  fastify.put(
+    '/billing-country',
+    async (request, reply) => {
+      const requestId = request.id ?? 'unknown';
+      const authHeader = request.headers.authorization;
+      if (!authHeader?.startsWith('Bearer ')) {
+        return reply.status(401).send({
+          ok: false,
+          requestId,
+          error: { code: 'UNAUTHORIZED', message: 'Missing or invalid authorization header.', status: 401 },
+        });
+      }
+      const user = await authenticateUser(authHeader.substring(7));
+      if (!user) {
+        return reply.status(401).send({
+          ok: false,
+          requestId,
+          error: { code: 'UNAUTHORIZED', message: 'Invalid or expired session.', status: 401 },
+        });
+      }
+
+      const body = request.body as { country?: unknown } | null;
+      const country = normalizeCountryCode(body?.country);
+      if (!country) {
+        return reply.status(400).send({
+          ok: false,
+          requestId,
+          error: { code: 'VALIDATION_ERROR', message: 'A valid ISO-3166 alpha-2 country is required.', status: 400 },
+        });
+      }
+
+      try {
+        const adminClient = getSupabaseAdmin();
+        const { data: previous, error: readError } = await adminClient
+          .from('profiles')
+          .select('billing_country')
+          .eq('id', user.id)
+          .maybeSingle();
+        if (readError && readError.code !== '42703') throw readError;
+
+        const { error } = await adminClient
+          .from('profiles')
+          .update({ billing_country: country })
+          .eq('id', user.id);
+        if (error && error.code !== '42703') throw error;
+
+        await recordAccountAuditEvent(adminClient, user.id, user.id, 'billing_country_updated', {
+          previous: normalizeCountryCode((previous as { billing_country?: unknown } | null)?.billing_country),
+          current: country,
+        });
+
+        return reply.send({ ok: true, requestId, country, persisted: error?.code !== '42703' });
+      } catch (err) {
+        request.log.error({ requestId, err }, 'billing country update error');
+        return reply.status(500).send({
+          ok: false,
+          requestId,
+          error: { code: 'BILLING_COUNTRY_ERROR', message: 'Unable to save billing country.', status: 500 },
         });
       }
     }

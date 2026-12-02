@@ -1,5 +1,5 @@
-import { getSupabaseUser } from '../../integrations/supabase/client.js';
-import { getSupabaseAdmin } from '../../integrations/supabase/client.js';
+import { createHash } from 'node:crypto';
+import { getSupabaseAdmin, getSupabaseUser } from '../../integrations/supabase/client.js';
 
 /**
  * Check for the latest compatible release for a given platform/architecture.
@@ -13,9 +13,10 @@ export async function checkForUpdate(
     architecture: 'x64' | 'arm64';
     currentVersion: string;
     channel: string;
+    userId: string;
   },
 ) {
-  const { platform, architecture, currentVersion, channel } = params;
+  const { platform, architecture, currentVersion, channel, userId } = params;
 
   // Get the channel
   const { data: channelData, error: channelError } = await userClient
@@ -25,7 +26,16 @@ export async function checkForUpdate(
     .eq('is_active', true)
     .single();
 
-  if (channelError || !channelData) {
+  if (channelError?.code === 'PGRST116') {
+    return {
+      ok: true,
+      updateAvailable: false,
+      release: undefined,
+      assets: [],
+    };
+  }
+  if (channelError) throw channelError;
+  if (!channelData) {
     return {
       ok: true,
       updateAvailable: false,
@@ -34,29 +44,46 @@ export async function checkForUpdate(
     };
   }
 
-  // Get releases for this channel, platform, architecture
-  // Exclude revoked releases. Filter by version >= currentVersion.
+  // Get non-revoked releases for this channel, platform, and architecture.
   const { data: releases, error: releaseError } = await userClient
     .from('desktop_releases')
     .select('*')
     .eq('channel_id', channelData.id)
     .eq('platform', platform)
     .eq('architecture', architecture)
-    .eq('is_revoked', false)
-    .order('version', { ascending: false });
+    .eq('is_revoked', false);
 
   if (releaseError) throw releaseError;
 
-  // Find the first release that is newer than currentVersion
-  // Simple string comparison works for semver-like versions
-  let latestRelease = null;
-  for (const release of releases ?? []) {
-    if (isVersionGreater(release.version, currentVersion)) {
-      latestRelease = release;
-      break;
-    }
+  const candidates = (releases ?? [])
+    .filter((release) =>
+      compareReleaseVersions(release.version, currentVersion) > 0 &&
+      isInRollout(release.id, userId, release.rollout_percentage),
+    )
+    .sort((left, right) => compareReleaseVersions(right.version, left.version));
+
+  if (candidates.length === 0) {
+    return {
+      ok: true,
+      updateAvailable: false,
+      release: undefined,
+      assets: [],
+    };
   }
 
+  // A metadata-only release must not appear as an installable update.
+  const { data: assets, error: assetError } = await userClient
+    .from('release_assets')
+    .select('release_id, id, asset_id, asset_type, package_url, package_hash_sha256, package_size_bytes, signed_metadata, signature, created_at')
+    .in('release_id', candidates.map((release) => release.id));
+
+  if (assetError) throw assetError;
+
+  const latestRelease = candidates.find((release) =>
+    (assets ?? []).some((asset) =>
+      asset.release_id === release.id && asset.asset_type === 'installer',
+    ),
+  );
   if (!latestRelease) {
     return {
       ok: true,
@@ -65,14 +92,6 @@ export async function checkForUpdate(
       assets: [],
     };
   }
-
-  // Get release assets
-  const { data: assets, error: assetError } = await userClient
-    .from('release_assets')
-    .select('id, asset_id, asset_type, package_url, package_hash_sha256, package_size_bytes, signed_metadata, signature, created_at')
-    .eq('release_id', latestRelease.id);
-
-  if (assetError) throw assetError;
 
   return {
     ok: true,
@@ -91,33 +110,92 @@ export async function checkForUpdate(
       isRollbackCompatible: latestRelease.is_rollback_compatible,
       createdAt: latestRelease.created_at,
     },
-    assets: (assets ?? []).map((a) => ({
-      id: a.id,
-      assetId: a.asset_id,
-      assetType: a.asset_type,
-      packageUrl: a.package_url,
-      packageHashSha256: a.package_hash_sha256,
-      packageSizeBytes: a.package_size_bytes ?? undefined,
-      signedMetadata: a.signed_metadata ?? undefined,
-      createdAt: a.created_at,
-    })),
+    assets: (assets ?? [])
+      .filter((asset) => asset.release_id === latestRelease.id)
+      .map((a) => ({
+        id: a.id,
+        assetId: a.asset_id,
+        assetType: a.asset_type,
+        packageUrl: a.package_url,
+        packageHashSha256: a.package_hash_sha256,
+        packageSizeBytes: a.package_size_bytes ?? undefined,
+        signedMetadata: a.signed_metadata ?? undefined,
+        createdAt: a.created_at,
+      })),
   };
 }
 
-/**
- * Simple semver comparison: returns true if v1 > v2.
- */
-function isVersionGreater(v1: string, v2: string): boolean {
-  const p1 = v1.split('.').map(Number);
-  const p2 = v2.split('.').map(Number);
-  const len = Math.max(p1.length, p2.length);
-  for (let i = 0; i < len; i++) {
-    const a = p1[i] ?? 0;
-    const b = p2[i] ?? 0;
-    if (a > b) return true;
-    if (a < b) return false;
+type PrereleaseIdentifier = { numeric: boolean; value: string };
+type ParsedReleaseVersion = {
+  major: string;
+  minor: string;
+  patch: string;
+  prerelease: PrereleaseIdentifier[] | null;
+};
+
+function parseReleaseVersion(value: string): ParsedReleaseVersion {
+  const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.exec(value);
+  if (!match) throw new Error(`Invalid release version: ${value}`);
+
+  const prerelease = match[4]?.split('.').map((identifier) => {
+    const numeric = /^\d+$/.test(identifier);
+    if (numeric && identifier.length > 1 && identifier.startsWith('0')) {
+      throw new Error(`Invalid release version: ${value}`);
+    }
+    return { numeric, value: identifier };
+  }) ?? null;
+
+  return {
+    major: match[1],
+    minor: match[2],
+    patch: match[3],
+    prerelease,
+  };
+}
+
+function compareNumericIdentifiers(left: string, right: string): number {
+  if (left.length !== right.length) return left.length > right.length ? 1 : -1;
+  if (left === right) return 0;
+  return left > right ? 1 : -1;
+}
+
+function compareReleaseVersions(left: string, right: string): number {
+  const a = parseReleaseVersion(left);
+  const b = parseReleaseVersion(right);
+  for (const key of ['major', 'minor', 'patch'] as const) {
+    const comparison = compareNumericIdentifiers(a[key], b[key]);
+    if (comparison !== 0) return comparison;
   }
-  return false;
+
+  if (!a.prerelease && !b.prerelease) return 0;
+  if (!a.prerelease) return 1;
+  if (!b.prerelease) return -1;
+
+  const length = Math.max(a.prerelease.length, b.prerelease.length);
+  for (let index = 0; index < length; index += 1) {
+    const leftIdentifier = a.prerelease[index];
+    const rightIdentifier = b.prerelease[index];
+    if (!leftIdentifier || !rightIdentifier) return leftIdentifier ? 1 : -1;
+    if (leftIdentifier.numeric && rightIdentifier.numeric) {
+      const comparison = compareNumericIdentifiers(leftIdentifier.value, rightIdentifier.value);
+      if (comparison !== 0) return comparison;
+    } else if (leftIdentifier.numeric !== rightIdentifier.numeric) {
+      return leftIdentifier.numeric ? -1 : 1;
+    } else if (leftIdentifier.value !== rightIdentifier.value) {
+      return leftIdentifier.value > rightIdentifier.value ? 1 : -1;
+    }
+  }
+  return 0;
+}
+
+function isInRollout(releaseId: string, userId: string, percentage: number): boolean {
+  if (percentage >= 100) return true;
+  if (percentage <= 0) return false;
+  const bucket = createHash('sha256')
+    .update(`${releaseId}:${userId}`)
+    .digest()
+    .readUInt32BE(0) % 100;
+  return bucket < percentage;
 }
 
 /**

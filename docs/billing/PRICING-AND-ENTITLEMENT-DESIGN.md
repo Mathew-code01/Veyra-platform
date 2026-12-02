@@ -1,39 +1,100 @@
 # VEYRA Pricing and Entitlement Design
 
-## Authority and current implementation
+## Authority
 
-The Platform API is the pricing and entitlement authority. Public subscription offers are read from published `plans` and `plan_prices`; checkout independently re-reads the selected active server-side price. The website must display the API response and must never submit an amount as authority. Regional offers are explicitly configured and are not currency conversions.
+The Platform API is the sole authority for prices, discounts, allowances,
+purchases and entitlements. The Website and Desktop render Platform responses
+and never submit an authoritative amount, allowance or entitlement.
 
-The pricing service previously synthesized a USD monthly offer when the database returned no published prices. That fallback has been removed: an empty catalogue now means no purchasable offer. Existing configured database prices are preserved.
+No synthetic offers are generated: when no approved price book or published
+plan price exists, the catalogue is empty and checkout is disabled. Money is
+stored and calculated in integer minor units with currency-specific precision.
 
-| Offer | Source of truth | Current status |
-|---|---|---|
-| Weekly/monthly/yearly subscription | `plans`, `plan_prices` | Checkout supports these intervals, subject to published row and Paystack plan configuration. Commercial relationships are not yet validated by a catalogue publication workflow. |
-| Credit packages/custom quantity | No approved package catalogue found | Disabled. `POST /api/v1/credits/purchase` returns `503 CREDIT_PURCHASE_NOT_CONFIGURED`; no amount is accepted as a purchasable price. |
-| BYOK/local modes | Account mode and desktop provider/local services | Mode flags exist; credential readiness and local readiness are not yet fully enforced centrally. |
+## Regional pricing architecture
 
-## Commercial configuration required
+- `GET /api/v1/pricing/countries` lists supported market/currency pairs.
+- `GET /api/v1/pricing/resolve` (public) resolves the billing country from:
+  1. an explicit customer selection (query parameter / region cookie),
+  2. the persisted account country (`profiles.billing_country`, migration
+     0021),
+  3. trusted edge geolocation headers (only when `TRUST_GEO_HEADERS=true`),
+  4. the configured `DEFAULT_BILLING_COUNTRY` fallback.
+- Nationality/citizenship is never used. IP data is not exposed to clients.
+- Supported Paystack merchant markets: NG (NGN, USD if eligible), ZA (ZAR),
+  GH (GHS), KE (KES, USD if eligible). Other countries can be added by an
+  administrator through an approved price book; no final price is invented.
+- `plan_prices.manual_regional_override` distinguishes an administrator's
+  configured local price from `automatic_conversion`. Manual prices win.
+  Automatic conversion is display-only and is never a checkout amount.
+- The Website separates "indicative USD comparison" from "actual checkout
+  currency". Checkout always uses the published `plan.currency` or the quoted
+  `creditQuote.currency`.
 
-An authorized owner must supply approved regional currency prices, weekly/monthly/yearly values, credit quantity tiers, supported custom quantity bounds, any discount rules, tax display rules, renewal configuration, and whether any grace period is offered. Do not seed invented amounts. Store money as integer minor units. Validate, before publication, `4 * weekly > monthly` and `12 * monthly > annual` per currency/region. For annual offers, calculate savings from configured values: `(12 * monthly - annual) / (12 * monthly)`. Credit tier unit prices must decrease across the approved tiers; all calculations use integer minor units with explicit rounding rules.
+## Exchange rates (display only)
 
-Price changes should be versioned/effective-dated and should not alter checkout intents already created. Checkout copies amount, currency, product, interval, user and provider reference into an immutable intent. A database publication transaction should reject invalid price relationships rather than relying on the website.
+- Source: exchangerate-api.com open endpoint (`open.er-api.com`), validated for
+  result, base currency, positive finite rate and provider timestamp.
+- Stored in `exchange_rate_history` with source, rate, fetched time and expiry.
+- Failure policy: cached non-expired → live verified fetch → expired stored
+  rate marked `isStale` → no conversion display. Never zero, never hardcoded.
+- Checkout never depends on a live rate request. A checkout quote snapshots
+  base price, source/target currency, effective rate, rate source, timestamp,
+  rounding policy, final amount and price-book version into an immutable
+  intent (`credit_purchase_intents` / `subscription_checkout_intents`).
 
-## Entitlements
+## Subscription tiers and allowances
 
-An active, paid subscription is exclusive and authoritative through its verified paid period. Otherwise the account may select at most two among credits, BYOK and local. The API must reject subscription plus any other mode and all three non-subscription modes. A transition must preserve balance, credentials and local files; it must not silently evict a mode. Expiry requires a user-selected valid combination before cloud access continues. Local inference remains a desktop operation and may remain available offline when runtime/model readiness is confirmed locally.
+- Plans are administrator-configured (e.g. Starter/Plus/Pro) with weekly,
+  monthly and annual prices stored per currency/market in integer minor units.
+- Server publication-time validation enforces, per plan and currency:
+  `4 × weekly > monthly` and `12 × monthly > annual`; annual has the best
+  effective rate. Larger tiers must cost more and include more usage.
+- Two independent limits are enforced by the Platform:
+  - `max_session_seconds` — maximum duration of a single cloud session;
+  - `included_usage_seconds` — total cloud assistance included per period.
+- Model-specific multipliers (`model_usage_multipliers`, basis points) make a
+  premium model consume more allowance; 10000 bps = 1×. The server ignores
+  client-reported multipliers. `increment_subscription_usage` locks the
+  subscription row, increments and rejects an allowance overrun atomically.
+- Usage records include used/remaining, period start/end, sessions count and
+  model rate. A limited plan is never described as unlimited.
 
-Current `account_ai_modes` validation covers the combination count, but current-period expiry and readiness validation need completion before describing it as production entitlement enforcement.
+## Credits
 
-## Checkout and fulfillment invariants
+- Versioned `credit_price_books`, gapless `credit_price_tiers` and
+  `credit_package_presets` are administrator-controlled; publication validates
+  the book before activation.
+- `POST /api/v1/pricing/credits/quote` and `POST /api/v1/credits/purchase`
+  recompute the server-authoritative quote; the browser never sets an amount.
+- Atomic grant/reserve/settle/release RPCs (migration 0018) preserve ownership
+  checks and idempotency; refunds/reversals are recorded in `payment_refunds`.
+- No silent expiry is configured. Consumption may differ per model/operation;
+  the pricing page explains this.
 
-1. Authenticate from the Platform API session, never a browser-supplied user ID.
-2. Resolve product/price server side and persist an immutable pending intent.
-3. Initialize Paystack with integer minor units, currency and a unique reference.
-4. Verify successful provider status, reference, amount, currency, customer and intent before fulfillment.
-5. Fulfill one time under a unique idempotency key and a database transaction.
-6. Credit reservations, settlement, release and ledger entries must be atomic and user-owned.
-7. A browser callback is status-display only; it cannot grant value.
+## Entitlement modes
+
+- Active subscription is exclusive: it cannot be combined with credits, BYOK
+  or local.
+- Without a subscription, at most two of credits, BYOK and local may be active.
+- Expiry forces a fresh mode choice; credits, BYOK credentials and local model
+  files are preserved and nothing is silently charged.
+- The Desktop mirrors the same rules via `shared/validation/aiModes.ts` and
+  writes changes to `PUT /api/v1/account/ai-modes`; it is not a billing
+  authority. Local inference stays in Electron and works offline when a model
+  and runtime are installed.
+
+## Administrator control and audit
+
+- Roles `billing`/`admin` are checked server-side for every commercial write.
+- Every change records admin ID, previous/new value, timestamp, region,
+  currency, product/plan, reason and version in `admin_pricing_audit`.
+- Draft → preview → publish is available through admin pricing endpoints and
+  `/admin/pricing`. Preview never changes a published catalogue or an existing
+  payment intent.
 
 ## Status
 
-Subscription checkout and payment-intent infrastructure exist. Credit payment fulfilment, authoritative credit prices, complete transactional webhook fulfilment, subscription renewal lifecycle verification, and readiness-backed mode selection remain incomplete. See [IMPLEMENTATION-PROGRESS.md](./IMPLEMENTATION-PROGRESS.md).
+Implementation exists and unit-typechecks pass. Production readiness is
+blocked by unapplied migrations, missing approved price books/Paystack plan
+codes, unverified Paystack test lifecycle, and an incomplete real-database
+concurrency/reconciliation test. See `IMPLEMENTATION-PROGRESS.md`.

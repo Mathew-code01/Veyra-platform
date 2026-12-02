@@ -67,6 +67,12 @@ export const API_PATHS: {
   pricingCountryCurrencies: (country: string) => string;
   pricingPlans: string;
   pricingDetect: string;
+  pricingResolve: string;
+  accountBillingCountry: string;
+  cloudAllowance: string;
+  subscriptionUsageEntitlement: string;
+  subscriptionUsageRecord: string;
+  subscriptionUsageState: string;
   pricingCredits: string;
   pricingCreditQuote: string;
   exchangeRateLatest: string;
@@ -130,6 +136,12 @@ export const API_PATHS: {
   pricingCountryCurrencies: (country: string) => '/api/v1/pricing/countries/' + country + '/currencies',
   pricingPlans: '/api/v1/pricing/plans',
   pricingDetect: '/api/v1/pricing/detect',
+  pricingResolve: '/api/v1/pricing/resolve',
+  accountBillingCountry: '/api/v1/account/billing-country',
+  cloudAllowance: '/api/v1/usage/cloud-allowance',
+  subscriptionUsageEntitlement: '/api/v1/subscriptions/usage/entitlement',
+  subscriptionUsageRecord: '/api/v1/subscriptions/usage/record',
+  subscriptionUsageState: '/api/v1/subscriptions/usage/state',
   pricingCredits: '/api/v1/pricing/credits',
   pricingCreditQuote: '/api/v1/pricing/credits/quote',
   exchangeRateLatest: '/api/v1/exchange/latest',
@@ -1017,8 +1029,61 @@ export class VeyraClient {
         amountCents: number;
         billingInterval: 'weekly' | 'monthly' | 'yearly';
         isAvailable: boolean;
+        tier?: string;
+        maxSessionSeconds?: number | null;
+        includedUsageSeconds?: number | null;
+        modelUsageMultipliers?: Record<string, number> | null;
+        creditsPurchasable?: boolean;
+        priceVersion?: string | null;
+        pricingMode?: 'manual_regional_override' | 'automatic_conversion';
       }>;
+      source?: 'live' | 'cache';
+      retrievedAt?: string;
+      checkoutAvailable?: boolean;
     }>('GET', `${API_PATHS.pricingPlans}?country=${encodeURIComponent(country)}&currency=${encodeURIComponent(currency)}`, undefined, { auth: false });
+  }
+
+  /** Resolve billing country anonymously or from the authenticated account. */
+  async resolveCountry(country?: string) {
+    const query = country ? `?country=${encodeURIComponent(country)}` : '';
+    return this.request<{
+      ok: boolean;
+      requestId: string;
+      country: string;
+      currency: string | null;
+      currencySymbol: string | null;
+      currencyExponent: number | null;
+      detectedBy: 'explicit' | 'account' | 'geolocation' | 'default';
+      isSupported: boolean;
+      availableCurrencies: Array<{ country: string; currency: string; currencySymbol: string }>;
+    }>('GET', `${API_PATHS.pricingResolve}${query}`, undefined, { auth: false });
+  }
+
+  async getBillingCountry() {
+    return this.resolveCountry();
+  }
+
+  async setBillingCountry(country: string) {
+    return this.request<{ ok: boolean; requestId: string; country: string; persisted: boolean }>(
+      'PUT',
+      API_PATHS.accountBillingCountry,
+      { country },
+    );
+  }
+
+  async getCloudAllowance() {
+    return this.request<{
+      ok: boolean;
+      requestId: string;
+      entitled: boolean;
+      reason?: string;
+      limitCents: number | null;
+      usedCents: number;
+      remainingCents: number | null;
+      percentUsed: number | null;
+      periodStart: string | null;
+      periodEnd: string | null;
+    }>('GET', API_PATHS.cloudAllowance);
   }
 
   async getCreditPricing(region: string, currency: string) {

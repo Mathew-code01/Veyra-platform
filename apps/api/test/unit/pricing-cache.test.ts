@@ -73,20 +73,12 @@ describe('regional pricing last-known-good cache', () => {
     expect(result.plans[0]?.planId).toBe('pre-migration-plan');
   });
 
-  it('supplies the approved reference commercial offer if database plans catalogue is empty', async () => {
+  it('keeps checkout unavailable when the published plans catalogue is empty', async () => {
     const admin = {
       from: vi.fn((table: string) => query([])),
     };
 
     const result = await getPlanPricingByCountry(admin as never, 'ZA', 'ZAR');
-    expect(result.plans).toHaveLength(1);
-    expect(result.plans[0]).toMatchObject({
-      planId: '47f925de-71f1-4b8f-84b8-0f53f823b629',
-      planName: 'VEYRA Cloud AI',
-      currency: 'USD',
-      amountCents: 2999,
-      billingInterval: 'monthly',
-      isAvailable: true,
-    });
+    expect(result.plans).toHaveLength(0);
   });
 });

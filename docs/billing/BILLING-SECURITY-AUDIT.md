@@ -1,28 +1,45 @@
 # Billing Security Audit
 
-Scope: website/Platform API/desktop billing paths as inspected in this implementation pass. No secret values are recorded here.
+Scope: Website, Platform API and Desktop billing paths as inspected on
+2026-12-02. No secret values are recorded here.
 
-| Severity | Component | Evidence | Remediation/status | Verification |
-|---|---|---|---|---|
-| High | Paystack webhook | Previously accepted only legacy `x-paystack-signature`; current Paystack signing format is timestamped `Paystack-Signature`. | Implemented timestamp + raw body HMAC-SHA512, 300s tolerance, all `v1` signatures and constant-time comparison; legacy header retained. | Unit tests added for valid, stale, malformed and legacy signatures; run results pending. |
-| High | Credit purchase | Previously returned `503` with no catalogue or fulfillment path. | Implemented server quote from a versioned price book, immutable intent snapshot, Paystack one-time checkout, verified webhook, idempotent atomic grant. Still fail-closed when no approved book exists. | Unit tests for pricing engine; route/typecheck/build pass; live Paystack test lifecycle not run. |
-| High | Pricing fallback | Country pricing synthesized a USD 29.99 monthly offer absent a published database price. | Removed synthetic offer; no configured offer now yields an empty catalogue. | Pricing service test asserts empty database remains unavailable. |
-| High | Credit accounting | Reservation ownership checks are present; previous multi-query balance updates were not atomic. | Migration 0018 adds row-locking RPCs for grant/reserve/settle/release; service uses them when installed and falls back to the legacy path until then. Migration not yet applied. | 0018 unapplied; concurrency test against a real Postgres/Supabase instance remains required. |
-| High | Payment fulfillment | Webhook event handling and verified transaction path exist; fulfillment is now idempotent for both subscriptions and credit purchases. | Event rows are reused on retry; credit grant keyed by intent id; Paystack transaction re-verified server-side. | Unit tests pass; end-to-end Paystack test webhook not run. |
-| Medium | Mode enforcement | Account modes reject subscription-plus-modes and >2 non-subscription flags. | Added period-end validation; expired periods force `subscription: false` on read and require a fresh selection on write. | Existing unit tests cover combinations; expiry-specific test not yet added. |
-| Medium | BYOK | Desktop provider architecture uses local credential handling; no verified server encrypted credential vault was found. | Do not imply API stores remote keys; verify OS secure storage and ownership before enabling BYOK cloud routing. | Not verified in this pass. |
-| Medium | Checkout URLs | Checkout request accepted arbitrary redirect URLs. | Added optional `CHECKOUT_REDIRECT_ORIGINS` allowlist; when configured, success/cancel URLs must match an allowed VEYRA origin. | Allowlist enforcement not covered by a dedicated test. |
+| Severity | Component | Finding | Status / verification |
+|---|---|---|---|
+| High | Paystack webhook | Timestamped `Paystack-Signature` support was missing. | Implemented: all `v1` signatures, 300s tolerance, HMAC-SHA512 over timestamp + raw body, constant-time compare; legacy header retained. Unit tests pass; live webhook lifecycle not run. |
+| High | Credit purchase | Previously returned 503 with no catalogue or fulfilment. | Server quote from versioned book, immutable intent, verified webhook, idempotent atomic grant. Fail-closed without an approved book. Unit tests pass; real Paystack test lifecycle not run. |
+| High | Pricing fallback | Country pricing synthesized a USD offer when the DB was empty. | Removed. Empty catalogue means no purchasable offer. Tests pass. |
+| High | Credit accounting | Legacy balance updates were not atomic. | Migration 0018 RPCs grant/reserve/settle/release with row locks and idempotency keys; service falls back when absent. Migration unapplied; real-Postgres concurrency test outstanding. |
+| High | Usage metering | `recordCloudUsage` overwrote instead of incrementing and accepted a client multiplier. | Rewritten: server multiplier only, per-session limit enforced, atomic RPC (`increment_subscription_usage`, migration 0021) with fail-closed optimistic fallback. 17 unit tests pass; migration unapplied. |
+| High | Publication validation | Invalid tier/interval relations could be published. | Publication-time `validateCreditPriceBook` and `validateSubscriptionOfferSet` checks added; failures return 400. Unit tests for the underlying validators pass; route-level admin test not added. |
+| High | Country detection | Guests were assigned the first country (NG) and geo headers were trusted blindly. | Public resolver with explicit > account > trusted geo > default precedence, header validation and opt-in `TRUST_GEO_HEADERS`. 10 unit tests pass. |
+| High | Exchange rates | Hardcoded mock rates were used for USD display. | Verified provider with strict response/timestamp validation, persisted metadata and stale policy; 5 unit tests pass. No live provider outage drill performed. |
+| Medium | Mode enforcement | Combination rules existed but Desktop had no validator or write-back. | Shared Desktop validator and Platform write-back added; Platform rules still authoritative. Unit tests pass; end-to-end mode transition not run. |
+| Medium | BYOK | OS-backed credential storage exists on Desktop; Platform stores metadata only. | Verified by code review and existing Desktop tests; no raw secret crosses IPC or is exposed to the Website. |
+| Medium | Checkout URLs | Redirect URLs were previously unconstrained. | `CHECKOUT_REDIRECT_ORIGINS` allowlist exists; no dedicated test added. |
+| Medium | Account country | New `profiles.billing_country` column requires migration 0021. | Endpoint degrades to `persisted: false` when the column is absent; no data is lost. |
 
 ## Migration safety
 
-Migration `0017_ai_modes_provider_metadata_documents.sql` is present as uncommitted work. The remote migration ledger currently reports only `0001`–`0008` as recorded, while later tables (including 0017) exist remotely; this mismatch must be reconciled before any `db push`. Migration `0018_credit_pricing_and_atomic_ledger.sql` was added in this pass but has **not** been applied. No production database changes were made.
+Migrations 0017–0021 are unapplied locally in the sense that no remote database
+change was made in this work. The remote migration ledger reportedly records
+only 0001–0008 while later tables exist; reconcile the history before any
+`supabase db push`. No production migration was run. Migration 0021 adds only
+`profiles.billing_country` and `increment_subscription_usage`; it seeds no
+commercial values.
+
+## Secret handling
+
+The pre-existing uncommitted `veyra-platform/.env.example` contains real-looking
+credential values and Stripe variable names that do not match the Paystack-only
+provider configuration. It must be reviewed/scrubbed by its owner before being
+committed; it was deliberately excluded from the implementation commit.
 
 ## Overall assessment
 
-The billing code path is now internally complete for test-mode subscriptions and
-one-time credit purchases, but it is not production-ready. Remaining
-prerequisites: apply and rehearse migration 0018, reconcile the remote migration
-ledger, seed an approved price book and plan prices, configure Paystack test
-credentials under the exact expected names, run the full Paystack test lifecycle
-(including duplicate and out-of-order webhooks), add refunds/reconciliation,
-complete a real-browser responsive pass, and separately approve live mode.
+The billing code paths are internally complete for test-mode subscriptions and
+one-time credit purchases and unit-tested. They are **not production-ready**.
+Outstanding prerequisites: remote migration approval/reconciliation, approved
+price books and plan prices, Paystack test credentials and merchant currency
+confirmation, real Postgres concurrency/refund tests, full Paystack webhook and
+renewal lifecycle verification, real-browser responsive QA, and a final
+production configuration review.

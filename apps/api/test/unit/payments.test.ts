@@ -13,6 +13,8 @@ import {
 } from '../../src/modules/payments/payments.service.js';
 import { MockPaymentProvider } from '../../src/modules/payments/payment-provider.mock.js';
 import { createPaymentProvider } from '../../src/modules/payments/payment-provider.js';
+import { PaystackProvider } from '../../src/modules/payments/payment-provider.js';
+import crypto from 'node:crypto';
 import { loadEnv, resetEnv } from '../../src/config/env.js';
 
 // Helper to create a mock Supabase query chain
@@ -121,6 +123,28 @@ describe('createPaymentProvider', () => {
 
   it('throws for unsupported provider', () => {
     expect(() => createPaymentProvider('stripe' as any)).toThrow('Unsupported payment provider');
+  });
+});
+
+describe('Paystack webhook signatures', () => {
+  const provider = new PaystackProvider({ secretKey: 'sk_test', publicKey: 'pk_test', webhookSecret: 'whsec_test', isLive: false });
+  const body = Buffer.from('{"event":"charge.success"}');
+  const now = 1_800_000_000;
+
+  it('accepts timestamped Paystack-Signature with a matching v1 key id', () => {
+    const digest = crypto.createHmac('sha512', 'whsec_test').update(`${now}.`).update(body).digest('hex');
+    expect(provider.verifyWebhookSignature(body, `t=${now},v1=whk_test:${digest}`, now)).toBe(true);
+  });
+
+  it('rejects timestamped signatures outside the replay window and malformed signatures', () => {
+    const digest = crypto.createHmac('sha512', 'whsec_test').update(`${now}.`).update(body).digest('hex');
+    expect(provider.verifyWebhookSignature(body, `t=${now},v1=whk_test:${digest}`, now + 301)).toBe(false);
+    expect(provider.verifyWebhookSignature(body, `t=${now},v1=whk_test:bad`, now)).toBe(false);
+  });
+
+  it('continues to accept the legacy x-paystack-signature during migration', () => {
+    const digest = crypto.createHmac('sha512', 'whsec_test').update(body).digest('hex');
+    expect(provider.verifyWebhookSignature(body, digest, now)).toBe(true);
   });
 });
 

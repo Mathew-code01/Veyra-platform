@@ -22,9 +22,11 @@ import {
   listPricingAudit,
   storeExchangeRate,
   getStoredExchangeRate,
+  previewPriceBook,
 } from './price-book.service.js';
 import { authenticateUser } from '../auth/auth.service.js';
 import { hasAdminRole, assignRole } from '../account/account.service.js';
+import { PricingConfigurationError } from '../pricing/pricing-catalogue.js';
 
 const adminPlugin: FastifyPluginAsync = async (fastify) => {
   // Admin: configure the internal monthly managed Cloud AI provider-cost cap.
@@ -1007,11 +1009,75 @@ const adminPlugin: FastifyPluginAsync = async (fastify) => {
         const result = await publishPriceBook(adminClient, user.id, priceBookId);
         return reply.send({ ok: true, requestId, ...result });
       } catch (err) {
+        if (err instanceof PricingConfigurationError) {
+          return reply.status(400).send({
+            ok: false,
+            requestId,
+            error: { code: err.code, message: err.message, status: 400 },
+          });
+        }
         request.log.error({ requestId, err }, 'admin price book publish error');
         return reply.status(500).send({
           ok: false,
           requestId,
           error: { code: 'ADMIN_PRICE_BOOK_ERROR', message: 'Unable to publish price book.', status: 500 },
+        });
+      }
+    }
+  );
+
+  // Preview what a customer in a selected market would see (draft-safe).
+  fastify.post(
+    '/pricing/price-books/:priceBookId/preview',
+    async (request, reply) => {
+      const requestId = request.id ?? 'unknown';
+      const { priceBookId } = request.params as { priceBookId: string };
+      const body = z.object({
+        country: z.string().length(2).transform((value) => value.toUpperCase()),
+        currency: z.string().length(3).transform((value) => value.toUpperCase()),
+      }).safeParse(request.body);
+      if (!body.success) {
+        return reply.status(400).send({
+          ok: false,
+          requestId,
+          error: { code: 'VALIDATION_ERROR', message: 'country and currency are required.', status: 400 },
+        });
+      }
+
+      const authHeader = request.headers.authorization;
+      if (!authHeader?.startsWith('Bearer ')) {
+        return reply.status(401).send({
+          ok: false,
+          requestId,
+          error: { code: 'UNAUTHORIZED', message: 'Missing or invalid authorization header.', status: 401 },
+        });
+      }
+      const user = await authenticateUser(authHeader.substring(7));
+      if (!user) {
+        return reply.status(401).send({
+          ok: false,
+          requestId,
+          error: { code: 'UNAUTHORIZED', message: 'Invalid or expired session.', status: 401 },
+        });
+      }
+      const adminClient = getSupabaseAdmin();
+      if (!(await hasAdminRole(adminClient, user.id, 'billing')) && !(await hasAdminRole(adminClient, user.id, 'admin'))) {
+        return reply.status(403).send({
+          ok: false,
+          requestId,
+          error: { code: 'FORBIDDEN', message: 'Billing administrator access is required.', status: 403 },
+        });
+      }
+
+      try {
+        const preview = await previewPriceBook(adminClient, priceBookId, body.data.country, body.data.currency);
+        return reply.send({ ok: true, requestId, ...preview });
+      } catch (err) {
+        request.log.error({ requestId, err }, 'admin price book preview error');
+        return reply.status(500).send({
+          ok: false,
+          requestId,
+          error: { code: 'PRICE_BOOK_PREVIEW_ERROR', message: 'Unable to preview this price book.', status: 500 },
         });
       }
     }
@@ -1148,6 +1214,7 @@ const adminPlugin: FastifyPluginAsync = async (fastify) => {
         currency: string;
         providerPriceId?: string | null;
         isActive?: boolean;
+        region?: string;
       };
       try {
         body = z.object({
@@ -1156,6 +1223,7 @@ const adminPlugin: FastifyPluginAsync = async (fastify) => {
           currency: z.string().length(3),
           providerPriceId: z.string().nullable().optional(),
           isActive: z.boolean().optional(),
+          region: z.string().length(2).optional(),
         }).parse(request.body);
       } catch {
         return reply.status(400).send({
@@ -1197,6 +1265,13 @@ const adminPlugin: FastifyPluginAsync = async (fastify) => {
         const result = await updatePlanPrice(adminClient, user.id, { planId, ...body });
         return reply.send({ ok: true, requestId, ...result });
       } catch (err) {
+        if (err instanceof PricingConfigurationError) {
+          return reply.status(400).send({
+            ok: false,
+            requestId,
+            error: { code: err.code, message: err.message, status: 400 },
+          });
+        }
         request.log.error({ requestId, err }, 'admin plan price update error');
         return reply.status(500).send({
           ok: false,

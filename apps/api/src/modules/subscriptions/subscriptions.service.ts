@@ -66,7 +66,7 @@ export async function createSubscription(
   adminClient: ReturnType<typeof getSupabaseAdmin>,
   userId: string,
   planId: string,
-  billingInterval: 'monthly' | 'yearly',
+  billingInterval: 'weekly' | 'monthly' | 'yearly',
   paymentMethodId?: string,
 ) {
   // Get the plan

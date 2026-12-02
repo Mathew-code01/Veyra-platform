@@ -912,18 +912,48 @@ export const CountryCurrencyListResponseSchema = z.object({
 
 export type CountryCurrencyListResponse = z.infer<typeof CountryCurrencyListResponseSchema>;
 
+export const PlanAllowanceSchema = z.object({
+  maxSessionSeconds: z.number().int().positive().nullable(),
+  includedUsageSeconds: z.number().int().positive().nullable(),
+  modelUsageMultipliers: z.record(z.string(), z.number().positive()).nullable(),
+  creditsPurchasable: z.boolean(),
+});
+
 export const PlanPriceByCountrySchema = z.object({
   planId: z.string(),
   planName: z.string(),
   planFamily: z.string(),
-  country: z.string().length(2),
+  description: z.string().optional(),
+  country: z.string().length(2).optional(),
   currency: z.string().length(3),
   amountCents: z.number().int().nonnegative(),
   billingInterval: z.enum(['weekly', 'monthly', 'yearly']),
   isAvailable: z.boolean(),
+  tier: z.string().optional(),
+  maxSessionSeconds: z.number().int().positive().nullable().optional(),
+  includedUsageSeconds: z.number().int().positive().nullable().optional(),
+  modelUsageMultipliers: z.record(z.string(), z.number().positive()).nullable().optional(),
+  creditsPurchasable: z.boolean().optional(),
+  priceVersion: z.string().nullable().optional(),
+  pricingMode: z.enum(['manual_regional_override', 'automatic_conversion']).optional(),
 });
 
 export type PlanPriceByCountry = z.infer<typeof PlanPriceByCountrySchema>;
+
+export const CountryResolutionResponseSchema = z.object({
+  ok: z.literal(true),
+  requestId: z.string(),
+  country: z.string().length(2),
+  currency: z.string().length(3).nullable(),
+  currencySymbol: z.string().nullable(),
+  currencyExponent: z.number().int().nullable(),
+  detectedBy: z.enum(['explicit', 'account', 'geolocation', 'default']),
+  isSupported: z.boolean(),
+  availableCurrencies: z.array(CountryCurrencySchema),
+  trustGeoHeaders: z.boolean().optional(),
+});
+
+export type CountryResolutionResponse = z.infer<typeof CountryResolutionResponseSchema>;
 
 export const PlanPricingResponseSchema = z.object({
   ok: z.literal(true),
@@ -932,6 +962,9 @@ export const PlanPricingResponseSchema = z.object({
   currency: z.string().length(3),
   currencySymbol: z.string(),
   currencyExponent: z.number().int(),
+  source: z.enum(['live', 'cache']).optional(),
+  retrievedAt: z.string().optional(),
+  checkoutAvailable: z.boolean().optional(),
   plans: z.array(PlanPriceByCountrySchema),
 });
 

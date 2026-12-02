@@ -218,7 +218,7 @@ export async function invokeCloudAI(
     } catch (err) {
       // Provider failure - release reservation if any
       if (reservationId) {
-        await releaseReservation(adminClient, reservationId);
+        await releaseReservation(adminClient, reservationId, userId);
       }
       return {
         ok: false,
@@ -238,7 +238,7 @@ export async function invokeCloudAI(
 
   // 12. Settle reservation (only Veyra-credited portion)
   if (reservationId) {
-    await settleReservation(adminClient, reservationId);
+    await settleReservation(adminClient, reservationId, userId);
   }
 
   // 13. Record audit metadata (safe - no sensitive content)
