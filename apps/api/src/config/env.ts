@@ -14,6 +14,12 @@ export const EnvSchema = z.object({
   CHECKOUT_REDIRECT_ORIGINS: z.string().optional(),
   LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace']).default('info'),
 
+  // Owner / founder provisioning. Server-side only. When set, the API verifies
+  // this exact Supabase Auth user, requires a verified email, ensures a profile,
+  // and grants the single `owner` role idempotently. Never accepted from a
+  // client registration form.
+  OWNER_EMAIL: z.string().email().optional(),
+
   // Supabase (optional until Phase 2)
   SUPABASE_URL: z.string().url().optional(),
   SUPABASE_ANON_KEY: z.string().min(1).optional(),

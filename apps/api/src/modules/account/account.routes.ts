@@ -19,6 +19,30 @@ import {
 import { authenticateUser } from '../auth/auth.service.js';
 import { normalizeCountryCode } from '../pricing/country-resolution.service.js';
 
+/**
+ * Map role-service authorization/validation failures to honest HTTP statuses
+ * instead of reporting every failure as a 500.
+ */
+function roleMutationErrorStatus(message: string): number {
+  if (
+    message.includes('cannot be assigned') ||
+    message.includes('cannot be revoked') ||
+    message.includes('Admin role required')
+  ) {
+    return 403;
+  }
+  if (
+    message.includes('cannot be assigned directly') ||
+    message.includes('cannot be revoked directly')
+  ) {
+    return 400;
+  }
+  if (message.includes('profile not found')) {
+    return 404;
+  }
+  return 500;
+}
+
 const accountPlugin: FastifyPluginAsync = async (fastify) => {
   // --- Get account status ---
   fastify.get(
@@ -303,13 +327,15 @@ const accountPlugin: FastifyPluginAsync = async (fastify) => {
         });
       } catch (err) {
         request.log.error({ requestId, err }, 'admin role assign error');
-        return reply.status(500).send({
+        const message = err instanceof Error ? err.message : 'Role assignment failed.';
+        const status = roleMutationErrorStatus(message);
+        return reply.status(status).send({
           ok: false,
           requestId,
           error: {
-            code: 'ADMIN_ROLE_ASSIGN_ERROR',
-            message: err instanceof Error ? err.message : 'Role assignment failed.',
-            status: 500,
+            code: status === 403 ? 'FORBIDDEN' : 'ADMIN_ROLE_ASSIGN_ERROR',
+            message,
+            status,
           },
         });
       }
@@ -382,13 +408,15 @@ const accountPlugin: FastifyPluginAsync = async (fastify) => {
         });
       } catch (err) {
         request.log.error({ requestId, err }, 'admin role revoke error');
-        return reply.status(500).send({
+        const message = err instanceof Error ? err.message : 'Role revocation failed.';
+        const status = roleMutationErrorStatus(message);
+        return reply.status(status).send({
           ok: false,
           requestId,
           error: {
-            code: 'ADMIN_ROLE_REVOKE_ERROR',
-            message: err instanceof Error ? err.message : 'Role revocation failed.',
-            status: 500,
+            code: status === 403 ? 'FORBIDDEN' : 'ADMIN_ROLE_REVOKE_ERROR',
+            message,
+            status,
           },
         });
       }

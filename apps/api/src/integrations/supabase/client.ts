@@ -84,6 +84,27 @@ export function clearUserClients(): void {
 }
 
 /**
+ * Re-authenticate a user with their password for a sensitive operation.
+ *
+ * Uses a short-lived anon client with no persisted session. Returns false when
+ * credentials are missing, Supabase is not configured, or the password is
+ * wrong. Never logs the password.
+ */
+export async function verifyUserPassword(email: string, password: string): Promise<boolean> {
+  const env = getEnv();
+  if (!env.SUPABASE_URL || !env.SUPABASE_ANON_KEY || !email || !password) {
+    return false;
+  }
+
+  const client = createClient(env.SUPABASE_URL, env.SUPABASE_ANON_KEY, {
+    auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+  });
+
+  const { data, error } = await client.auth.signInWithPassword({ email, password });
+  return !error && Boolean(data.user);
+}
+
+/**
  * Reset all cached clients (test helper).
  */
 export function resetSupabaseClients(): void {

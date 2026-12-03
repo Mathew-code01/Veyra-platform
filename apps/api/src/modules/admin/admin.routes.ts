@@ -1,6 +1,9 @@
-import type { FastifyPluginAsync } from 'fastify';
+import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
-import { getSupabaseAdmin } from '../../integrations/supabase/client.js';
+import { getSupabaseAdmin, verifyUserPassword } from '../../integrations/supabase/client.js';
+import { getEnv } from '../../config/env.js';
+import { provisionOwnerFromConfig } from './owner-provisioning.service.js';
+import { ADMIN_ROLES, ROLE_PERMISSIONS } from './permissions.js';
 import {
   adminLookupUser,
   adminAdjustCredits,
@@ -25,7 +28,7 @@ import {
   previewPriceBook,
 } from './price-book.service.js';
 import { authenticateUser } from '../auth/auth.service.js';
-import { hasAdminRole, assignRole } from '../account/account.service.js';
+import { hasAdminRole, hasExactRole, listActiveRoles } from '../account/account.service.js';
 import { PricingConfigurationError } from '../pricing/pricing-catalogue.js';
 
 const adminPlugin: FastifyPluginAsync = async (fastify) => {
@@ -694,136 +697,394 @@ const adminPlugin: FastifyPluginAsync = async (fastify) => {
     }
   );
 
-  // --- Admin: Role bootstrap (first admin creation) ---
-  fastify.post(
-    '/roles/bootstrap',
-    async (request, reply) => {
-      const requestId = request.id ?? 'unknown';
+  // --- Admin: Owner provisioning (config-driven, idempotent) ---
+  // Replaces the previous first-come bootstrap. Only the exact OWNER_EMAIL
+  // account may trigger provisioning, and only after its email is verified.
+  // The role is granted server-side; no role is ever read from the request body.
+  const handleOwnerProvisioning = async (
+    request: FastifyRequest,
+    reply: FastifyReply,
+  ) => {
+    const requestId = request.id ?? 'unknown';
 
-      const authHeader = request.headers.authorization;
-      if (!authHeader || !authHeader.startsWith('Bearer ')) {
-        return reply.status(401).send({
-          ok: false,
-          requestId,
-          error: {
-            code: 'UNAUTHORIZED',
-            message: 'Missing or invalid authorization header.',
-            status: 401,
-          },
-        });
-      }
+    const authHeader = request.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      return reply.status(401).send({
+        ok: false,
+        requestId,
+        error: {
+          code: 'UNAUTHORIZED',
+          message: 'Missing or invalid authorization header.',
+          status: 401,
+        },
+      });
+    }
 
-      const accessToken = authHeader.substring(7);
-      const user = await authenticateUser(accessToken);
-      if (!user) {
-        return reply.status(401).send({
-          ok: false,
-          requestId,
-          error: {
-            code: 'UNAUTHORIZED',
-            message: 'Invalid or expired session.',
-            status: 401,
-          },
-        });
-      }
+    const user = await authenticateUser(authHeader.substring(7));
+    if (!user) {
+      return reply.status(401).send({
+        ok: false,
+        requestId,
+        error: {
+          code: 'UNAUTHORIZED',
+          message: 'Invalid or expired session.',
+          status: 401,
+        },
+      });
+    }
 
-      const adminClient = getSupabaseAdmin();
+    const configuredEmail = (getEnv().OWNER_EMAIL ?? '').trim().toLowerCase();
+    if (!configuredEmail) {
+      return reply.status(503).send({
+        ok: false,
+        requestId,
+        error: {
+          code: 'OWNER_NOT_CONFIGURED',
+          message: 'OWNER_EMAIL is not configured on the server.',
+          status: 503,
+        },
+      });
+    }
 
-      // Check if any admin roles exist
-      const { data: existingAdmins, error: adminError } = await adminClient
-        .from('admin_roles')
-        .select('id')
-        .eq('role', 'admin')
-        .eq('is_active', true);
+    if ((user.email ?? '').trim().toLowerCase() !== configuredEmail) {
+      return reply.status(403).send({
+        ok: false,
+        requestId,
+        error: {
+          code: 'OWNER_ONLY',
+          message: 'Only the configured owner account may run owner provisioning.',
+          status: 403,
+        },
+      });
+    }
 
-      if (adminError) {
-        request.log.error({ requestId, err: adminError }, 'admin bootstrap check error');
-        return reply.status(500).send({
-          ok: false,
-          requestId,
-          error: {
-            code: 'BOOTSTRAP_ERROR',
-            message: 'Failed to check existing admin roles.',
-            status: 500,
-          },
-        });
-      }
+    try {
+      const result = await provisionOwnerFromConfig(getSupabaseAdmin(), {
+        ownerEmail: configuredEmail,
+      });
 
-      if (existingAdmins && existingAdmins.length > 0) {
-        return reply.status(409).send({
-          ok: false,
-          requestId,
-          error: {
-            code: 'BOOTSTRAP_ALREADY_COMPLETE',
-            message: 'Admin bootstrap has already been completed.',
-            status: 409,
-          },
-        });
-      }
-
-      // Check if the requesting user is the first user (allow self-bootstrap)
-      const { count: userCount } = await adminClient
-        .from('profiles')
-        .select('id', { count: 'exact', head: true });
-
-      // Allow bootstrap if this is the first user or if we're in development
-      const isFirstUser = (userCount ?? 0) <= 1;
-      const isDevelopment = process.env.NODE_ENV === 'development';
-
-      if (!isFirstUser && !isDevelopment) {
-        return reply.status(403).send({
-          ok: false,
-          requestId,
-          error: {
-            code: 'BOOTSTRAP_NOT_ALLOWED',
-            message: 'Admin bootstrap is only allowed for the first user or in development mode.',
-            status: 403,
-          },
-        });
-      }
-
-      // Assign admin role to the requesting user
-      try {
-        const result = await assignRole(
-          adminClient,
-          user.id, // granting admin (self)
-          user.id, // target user (self)
-          'admin',
-        );
-
-        if (!result.granted) {
+      switch (result.status) {
+        case 'provisioned':
+        case 'already_provisioned':
+          return reply.send({
+            ok: true,
+            requestId,
+            status: result.status,
+            userId: result.userId,
+            message:
+              result.status === 'provisioned'
+                ? 'Owner role provisioned.'
+                : 'Owner role was already provisioned.',
+          });
+        case 'email_unverified':
+          return reply.status(403).send({
+            ok: false,
+            requestId,
+            error: {
+              code: 'OWNER_EMAIL_UNVERIFIED',
+              message: result.message ?? 'The owner email is not verified.',
+              status: 403,
+            },
+          });
+        case 'user_not_found':
+          return reply.status(404).send({
+            ok: false,
+            requestId,
+            error: {
+              code: 'OWNER_NOT_REGISTERED',
+              message: result.message ?? 'The owner email is not registered.',
+              status: 404,
+            },
+          });
+        case 'owner_conflict':
           return reply.status(409).send({
             ok: false,
             requestId,
             error: {
-              code: 'ROLE_ALREADY_EXISTS',
-              message: 'Admin role already assigned to this user.',
+              code: 'OWNER_CONFLICT',
+              message: result.message ?? 'A different active owner already exists.',
               status: 409,
+            },
+          });
+        case 'not_configured':
+          return reply.status(503).send({
+            ok: false,
+            requestId,
+            error: {
+              code: 'OWNER_NOT_CONFIGURED',
+              message: 'OWNER_EMAIL is not configured on the server.',
+              status: 503,
+            },
+          });
+        default:
+          request.log.error({ requestId, result }, 'owner provisioning failed');
+          return reply.status(500).send({
+            ok: false,
+            requestId,
+            error: {
+              code: 'OWNER_PROVISIONING_FAILED',
+              message: result.message ?? 'Owner provisioning failed.',
+              status: 500,
+            },
+          });
+      }
+    } catch (err) {
+      request.log.error({ requestId, err }, 'owner provisioning error');
+      return reply.status(500).send({
+        ok: false,
+        requestId,
+        error: {
+          code: 'OWNER_PROVISIONING_ERROR',
+          message: 'An unexpected error occurred during owner provisioning.',
+          status: 500,
+        },
+      });
+    }
+  };
+
+  fastify.post('/roles/bootstrap', handleOwnerProvisioning);
+  fastify.post('/owner/ensure', handleOwnerProvisioning);
+
+  // --- Admin: Ownership transfer (re-auth + atomic swap + audit) ---
+  fastify.post('/owner/transfer', async (request, reply) => {
+    const requestId = request.id ?? 'unknown';
+
+    const body = z
+      .object({
+        targetUserId: z.string().uuid(),
+        password: z.string().min(1).max(200),
+        reason: z.string().min(5).max(500),
+      })
+      .safeParse(request.body);
+
+    if (!body.success) {
+      return reply.status(400).send({
+        ok: false,
+        requestId,
+        error: {
+          code: 'VALIDATION_ERROR',
+          message: 'Provide targetUserId, the current owner password, and a reason.',
+          status: 400,
+        },
+      });
+    }
+
+    const authHeader = request.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      return reply.status(401).send({
+        ok: false,
+        requestId,
+        error: {
+          code: 'UNAUTHORIZED',
+          message: 'Missing or invalid authorization header.',
+          status: 401,
+        },
+      });
+    }
+
+    const user = await authenticateUser(authHeader.substring(7));
+    if (!user) {
+      return reply.status(401).send({
+        ok: false,
+        requestId,
+        error: {
+          code: 'UNAUTHORIZED',
+          message: 'Invalid or expired session.',
+          status: 401,
+        },
+      });
+    }
+
+    const adminClient = getSupabaseAdmin();
+
+    if (!(await hasExactRole(adminClient, user.id, 'owner'))) {
+      return reply.status(403).send({
+        ok: false,
+        requestId,
+        error: {
+          code: 'OWNER_ONLY',
+          message: 'Only the current owner may transfer ownership.',
+          status: 403,
+        },
+      });
+    }
+
+    // Sensitive operation: require the current password, not just a live JWT.
+    if (!(await verifyUserPassword(user.email, body.data.password))) {
+      return reply.status(401).send({
+        ok: false,
+        requestId,
+        error: {
+          code: 'REAUTH_FAILED',
+          message: 'Password verification failed. Ownership was not transferred.',
+          status: 401,
+        },
+      });
+    }
+
+    if (body.data.targetUserId === user.id) {
+      return reply.status(400).send({
+        ok: false,
+        requestId,
+        error: {
+          code: 'INVALID_TARGET',
+          message: 'The target must differ from the current owner.',
+          status: 400,
+        },
+      });
+    }
+
+    const { data: targetData, error: targetError } = await adminClient.auth.admin.getUserById(
+      body.data.targetUserId,
+    );
+
+    if (targetError || !targetData?.user) {
+      return reply.status(404).send({
+        ok: false,
+        requestId,
+        error: {
+          code: 'TARGET_NOT_FOUND',
+          message: 'The target user does not exist.',
+          status: 404,
+        },
+      });
+    }
+
+    if (!targetData.user.email_confirmed_at && !targetData.user.confirmed_at) {
+      return reply.status(400).send({
+        ok: false,
+        requestId,
+        error: {
+          code: 'TARGET_EMAIL_UNVERIFIED',
+          message: 'The target user must have a verified email before receiving ownership.',
+          status: 400,
+        },
+      });
+    }
+
+    const { data: targetProfile } = await adminClient
+      .from('profiles')
+      .select('id')
+      .eq('id', targetData.user.id)
+      .maybeSingle();
+
+    if (!targetProfile) {
+      return reply.status(409).send({
+        ok: false,
+        requestId,
+        error: {
+          code: 'TARGET_PROFILE_MISSING',
+          message: 'The target user has no profile row. Owner provisioning/repair must run first.',
+          status: 409,
+        },
+      });
+    }
+
+    try {
+      const { error } = await adminClient.rpc('transfer_ownership', {
+        p_actor: user.id,
+        p_target: targetData.user.id,
+        p_reason: body.data.reason,
+      });
+
+      if (error) {
+        if (error.code === 'PGRST202' || /could not find the function/i.test(error.message)) {
+          return reply.status(503).send({
+            ok: false,
+            requestId,
+            error: {
+              code: 'OWNERSHIP_TRANSFER_UNAVAILABLE',
+              message:
+                'Ownership transfer requires migration ' +
+                '0022_owner_role_and_ownership_transfer.sql to be applied.',
+              status: 503,
             },
           });
         }
 
-        return reply.send({
-          ok: true,
-          requestId,
-          message: 'Admin role bootstrapped successfully.',
-          userId: user.id,
-          role: 'admin',
-        });
-      } catch (err) {
-        request.log.error({ requestId, err }, 'admin bootstrap error');
+        request.log.error({ requestId, err: error }, 'ownership transfer error');
         return reply.status(500).send({
           ok: false,
           requestId,
           error: {
-            code: 'BOOTSTRAP_ERROR',
-            message: 'An unexpected error occurred during admin bootstrap.',
+            code: 'OWNERSHIP_TRANSFER_FAILED',
+            message: error.message,
             status: 500,
           },
         });
       }
+
+      return reply.send({
+        ok: true,
+        requestId,
+        previousOwnerId: user.id,
+        newOwnerId: targetData.user.id,
+      });
+    } catch (err) {
+      request.log.error({ requestId, err }, 'ownership transfer error');
+      return reply.status(500).send({
+        ok: false,
+        requestId,
+        error: {
+          code: 'OWNERSHIP_TRANSFER_ERROR',
+          message: 'An unexpected error occurred during ownership transfer.',
+          status: 500,
+        },
+      });
     }
-  );
+  });
+
+  // --- Admin: Permission matrix (any active admin role) ---
+  fastify.get('/roles/permissions', async (request, reply) => {
+    const requestId = request.id ?? 'unknown';
+
+    const authHeader = request.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      return reply.status(401).send({
+        ok: false,
+        requestId,
+        error: {
+          code: 'UNAUTHORIZED',
+          message: 'Missing or invalid authorization header.',
+          status: 401,
+        },
+      });
+    }
+
+    const user = await authenticateUser(authHeader.substring(7));
+    if (!user) {
+      return reply.status(401).send({
+        ok: false,
+        requestId,
+        error: {
+          code: 'UNAUTHORIZED',
+          message: 'Invalid or expired session.',
+          status: 401,
+        },
+      });
+    }
+
+    const actorRoles = await listActiveRoles(getSupabaseAdmin(), user.id);
+    if (actorRoles.length === 0) {
+      return reply.status(403).send({
+        ok: false,
+        requestId,
+        error: {
+          code: 'FORBIDDEN',
+          message: 'Admin access required.',
+          status: 403,
+        },
+      });
+    }
+
+    return reply.send({
+      ok: true,
+      requestId,
+      actorRoles,
+      roles: ADMIN_ROLES,
+      permissions: ROLE_PERMISSIONS,
+    });
+  });
 
   // ========================================================================
   // Admin: Price book management

@@ -17,7 +17,7 @@ Phase 0 complete. This plan reflects the intended incremental implementation. It
 | 6 | Credits and usage ledger: transactional ledger, reservations, settlement, release | No double spend; concurrency-safe; failed ops release reservations | Complete |
 | 7 | Cloud AI gateway: authorized cloud execution behind provider interfaces | Unauthorized requests rejected; no silent paid fallback; usage recorded; no BYOK storage | Complete |
 | 8 | Models, modules and downloads: catalogue, manifests, compatibility, authorized distribution | Invalid manifests rejected; hash metadata present; no automatic large downloads | Complete |
-| 9 | Desktop release and updater API: channels, compatibility, signed metadata | Latest compatible queryable; integrity metadata present; no arbitrary URL trusted | Pending |
+| 9 | Desktop release and updater API: channels, compatibility, signed metadata | Latest compatible queryable; integrity metadata present; no arbitrary URL trusted | In progress |
 | 10 | Backups, notifications, administration: opt-in backup metadata, email adapters, protected admin | Backups opt-in; admin verified server-side; sensitive actions audited | Pending |
 | 11 | Integration readiness: SDK, API docs, integration tests, deployment guide, contracts | Website/desktop contracts documented; schemas versioned; deployment prereqs known | Pending |
 

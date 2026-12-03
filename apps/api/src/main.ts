@@ -2,9 +2,11 @@ import dotenv from 'dotenv';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildApp } from './app.ts';
-import { loadEnv } from './config/env.ts';
+import { loadEnv, getEnv } from './config/env.ts';
 import { buildServerConfig } from './config/server.ts';
 import { getLogger } from './lib/logger.ts';
+import { getSupabaseAdmin } from './integrations/supabase/client.ts';
+import { provisionOwnerFromConfig } from './modules/admin/owner-provisioning.service.ts';
 
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 dotenv.config({ path: resolve(projectRoot, '.env') });
@@ -19,6 +21,25 @@ async function main() {
   logger.info({ service: 'veyra-platform', version: '0.1.0', env: config.nodeEnv }, 'starting server');
 
   const app = await buildApp();
+
+  // Idempotent, config-driven owner provisioning. Non-fatal: a missing or
+  // unverified owner must not prevent the API from serving other routes.
+  const ownerEmail = getEnv().OWNER_EMAIL?.trim();
+  if (ownerEmail && getEnv().NODE_ENV !== 'test') {
+    try {
+      const result = await provisionOwnerFromConfig(getSupabaseAdmin(), { ownerEmail });
+      if (result.status === 'provisioned') {
+        logger.info({ userId: result.userId }, 'owner role provisioned');
+      } else if (result.status !== 'already_provisioned') {
+        logger.warn(
+          { status: result.status, message: result.message },
+          'owner provisioning did not grant the owner role',
+        );
+      }
+    } catch (err) {
+      logger.warn({ err }, 'owner provisioning check failed (non-fatal)');
+    }
+  }
 
   try {
     const host = process.env.HOST ?? (config.isProduction ? '0.0.0.0' : '127.0.0.1');

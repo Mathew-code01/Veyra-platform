@@ -1,12 +1,18 @@
 import { getSupabaseAdmin, getSupabaseUser } from '../../integrations/supabase/client.js';
+import {
+  canAssignRole,
+  canRevokeRole,
+  normalizeRoles,
+  type AdminRole,
+} from '../admin/permissions.js';
 
-export type AccountRole = 'admin' | 'support' | 'auditor' | 'billing';
+export type AccountRole = AdminRole;
 
 /**
- * Check if a user has a specific admin role.
+ * Exact role check. Expired roles are treated as inactive.
  * Server-side only.
  */
-export async function hasAdminRole(
+export async function hasExactRole(
   adminClient: ReturnType<typeof getSupabaseAdmin>,
   userId: string,
   role: AccountRole,
@@ -30,7 +36,50 @@ export async function hasAdminRole(
 }
 
 /**
+ * Check whether a user holds a role.
+ *
+ * The `owner` role is a strict superset of every other admin role, so an owner
+ * satisfies every non-owner check. `hasAdminRole(user, 'owner')` is only true
+ * for an actual owner.
+ */
+export async function hasAdminRole(
+  adminClient: ReturnType<typeof getSupabaseAdmin>,
+  userId: string,
+  role: AccountRole,
+): Promise<boolean> {
+  if (role !== 'owner' && (await hasExactRole(adminClient, userId, 'owner'))) {
+    return true;
+  }
+
+  return hasExactRole(adminClient, userId, role);
+}
+
+/**
+ * List a user's active, unexpired admin roles.
+ */
+export async function listActiveRoles(
+  adminClient: ReturnType<typeof getSupabaseAdmin>,
+  userId: string,
+): Promise<AdminRole[]> {
+  const { data, error } = await adminClient
+    .from('admin_roles')
+    .select('role, expires_at, is_active')
+    .eq('user_id', userId)
+    .eq('is_active', true);
+
+  if (error) return [];
+
+  const now = Date.now();
+  return normalizeRoles(
+    (data ?? [])
+      .filter((row) => !row.expires_at || new Date(row.expires_at).getTime() > now)
+      .map((row) => row.role),
+  );
+}
+
+/**
  * Require admin role for an operation. Throws if not authorized.
+ * Owners satisfy every non-owner requirement.
  */
 export async function requireAdminRole(
   adminClient: ReturnType<typeof getSupabaseAdmin>,
@@ -45,7 +94,10 @@ export async function requireAdminRole(
 
 /**
  * Assign an admin role to a user.
- * Server-side only. Requires admin privileges.
+ * Server-side only. Requires owner/admin privileges.
+ *
+ * The `owner` role is never assignable here; it is only granted by server-side
+ * provisioning or the audited ownership-transfer flow.
  */
 export async function assignRole(
   adminClient: ReturnType<typeof getSupabaseAdmin>,
@@ -53,10 +105,25 @@ export async function assignRole(
   userId: string,
   role: AccountRole,
 ): Promise<{ granted: boolean }> {
-  // Verify the granting admin has the 'admin' role
-  const hasAdmin = await hasAdminRole(adminClient, grantingAdminId, 'admin');
-  if (!hasAdmin) {
-    throw new Error('Admin role required to assign roles');
+  if (role === 'owner') {
+    throw new Error(
+      'The owner role cannot be assigned directly. Use the audited ownership transfer flow.',
+    );
+  }
+
+  const actorRoles = await listActiveRoles(adminClient, grantingAdminId);
+  if (!canAssignRole(actorRoles, role)) {
+    throw new Error(`Role ${role} cannot be assigned by the current actor`);
+  }
+
+  const { data: targetProfile, error: targetError } = await adminClient
+    .from('profiles')
+    .select('id')
+    .eq('id', userId)
+    .maybeSingle();
+
+  if (targetError || !targetProfile) {
+    throw new Error('Target user profile not found');
   }
 
   // Check if role already exists
@@ -65,7 +132,7 @@ export async function assignRole(
     .select('id, is_active')
     .eq('user_id', userId)
     .eq('role', role)
-    .single();
+    .maybeSingle();
 
   if (existing) {
     if (existing.is_active) {
@@ -121,6 +188,8 @@ export async function assignRole(
 /**
  * Revoke an admin role from a user.
  * Server-side only.
+ *
+ * The `owner` role cannot be revoked here; ownership must be transferred.
  */
 export async function revokeRole(
   adminClient: ReturnType<typeof getSupabaseAdmin>,
@@ -128,9 +197,15 @@ export async function revokeRole(
   userId: string,
   role: AccountRole,
 ): Promise<{ revoked: boolean }> {
-  const hasAdmin = await hasAdminRole(adminClient, grantingAdminId, 'admin');
-  if (!hasAdmin) {
-    throw new Error('Admin role required to revoke roles');
+  if (role === 'owner') {
+    throw new Error(
+      'The owner role cannot be revoked directly. Transfer ownership instead.',
+    );
+  }
+
+  const actorRoles = await listActiveRoles(adminClient, grantingAdminId);
+  if (!canRevokeRole(actorRoles, role)) {
+    throw new Error(`Role ${role} cannot be revoked by the current actor`);
   }
 
   const { error } = await adminClient

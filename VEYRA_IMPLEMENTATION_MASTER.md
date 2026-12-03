@@ -1,6 +1,6 @@
 # VEYRA implementation master checkpoint
 
-Updated: 2026-11-18 (Africa/Johannesburg)
+Updated: 2026-11-22 (Africa/Johannesburg)
 
 ## Current repository state
 
@@ -48,3 +48,10 @@ Updated: 2026-11-18 (Africa/Johannesburg)
 - Managed Cloud inference, BYOK vault/inference, payment lifecycle, admin bootstrap, model download/inference, full practice journey, and full cross-project journeys remain unverified or incomplete.
 - Sharp native dependency alignment and actual ONNX/Kokoro inference remain unverified.
 - Figma-driven visual work is pending the connected design source; existing UI should not be represented as Figma-matched.
+
+## Latest verification: release API and local Website
+
+- Platform API is healthy on port 3000. Release update checks now use SemVer ordering, stable per-user rollout cohorts, and installer availability; channel database errors are no longer treated as an empty result. Listing releases checks the caller's admin role before using the service-role client.
+- Platform API tests passed (23 files, 169 tests), release-focused tests passed (14 tests), and API/contracts typechecks passed. Platform ESLint currently cannot lint because the repo's ESLint 9 config is empty and ignores `src`/`test`.
+- Website dev/start and its default app and redirect origins now use port 51730. The dev server is responding on that port, Platform CORS accepts `http://localhost:51730`, and the integrated browser loaded and refreshed the About page and displayed live Platform pricing.
+- Website typecheck, lint, and the redirect-origin test passed. The full suite completed with 25/26 tests passing; the remaining FAQ test sees duplicate Billing tabs after duplicate component renders. No commits or pushes were made.

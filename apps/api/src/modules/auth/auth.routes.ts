@@ -85,14 +85,27 @@ const authPlugin: FastifyPluginAsync = async (fastify) => {
           });
         }
 
-        // Create profile record using service_role (server-side operation)
-        await supabase.from('profiles').insert({
-          id: data.user.id,
-          email: data.user.email ?? email,
-          display_name: null,
-          locale: 'en',
-          status: 'active',
-        });
+        // Ensure a profile record exists using service_role (server-side).
+        // The DB trigger added in migration 0022 normally creates it; this
+        // upsert keeps the path working before the migration is applied and
+        // avoids duplicate-key failures. Errors are logged, not swallowed.
+        const { error: profileError } = await supabase.from('profiles').upsert(
+          {
+            id: data.user.id,
+            email: data.user.email ?? email,
+            display_name: null,
+            locale: 'en',
+            status: 'active',
+          },
+          { onConflict: 'id', ignoreDuplicates: true },
+        );
+
+        if (profileError) {
+          request.log.error(
+            { requestId, userId: data.user.id, err: profileError },
+            'profile creation failed after registration',
+          );
+        }
 
         const response = {
           ok: true,

@@ -87,3 +87,49 @@ describe('Supabase migrations (structural)', () => {
     expect(sql).toContain('references public.devices(id)');
   });
 });
+
+describe('0022 owner role and ownership transfer (structural)', () => {
+  const sql = readFileSync(
+    join(MIGRATIONS_DIR, '0022_owner_role_and_ownership_transfer.sql'),
+    'utf8',
+  );
+
+  it('allows the owner role without dropping existing roles', () => {
+    expect(sql).toMatch(/role in \('owner', 'admin', 'support', 'auditor', 'billing'\)/);
+  });
+
+  it('enforces at most one active owner', () => {
+    expect(sql).toMatch(/create unique index if not exists idx_admin_roles_single_active_owner/);
+    expect(sql).toMatch(/where role = 'owner' and is_active = true/);
+  });
+
+  it('creates profiles for new auth users and backfills existing ones', () => {
+    expect(sql).toMatch(/create trigger on_auth_user_created/);
+    expect(sql).toMatch(/after insert on auth\.users/);
+    expect(sql).toMatch(/insert into public\.profiles/);
+    expect(sql).toMatch(/from auth\.users u/);
+  });
+
+  it('performs ownership transfer atomically and writes an audit event', () => {
+    expect(sql).toMatch(/create or replace function public\.transfer_ownership/);
+    expect(sql).toMatch(/ownership_transferred/);
+    expect(sql).toMatch(/admin_audit_events/);
+  });
+
+  it('revokes direct ownership-transfer execution from client roles', () => {
+    expect(sql).toMatch(/revoke all on function public\.transfer_ownership\(uuid, uuid, text\) from anon/);
+    expect(sql).toMatch(/revoke all on function public\.transfer_ownership\(uuid, uuid, text\) from authenticated/);
+  });
+
+  it('does not seed users or grant roles at migration time', () => {
+    const beforeFunction = sql.slice(
+      0,
+      sql.indexOf('create or replace function public.transfer_ownership'),
+    );
+    expect(beforeFunction).not.toMatch(/insert into public\.admin_roles/i);
+    expect(beforeFunction).not.toMatch(/insert into auth\.users/i);
+    // No secret material, only an explicit EXECUTE grant to service_role.
+    expect(sql).not.toMatch(/service_role_key/i);
+    expect(sql).not.toMatch(/service_role\s*=\s*['"]/i);
+  });
+});

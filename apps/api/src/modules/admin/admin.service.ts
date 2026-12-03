@@ -1,44 +1,29 @@
 import { getSupabaseAdmin } from '../../integrations/supabase/client.js';
+import { hasAdminRole as hasAdminRoleBase } from '../account/account.service.js';
+import type { AdminRole as PermissionAdminRole } from './permissions.js';
 
 /**
  * Admin service - protected administrative operations.
  * Admin access based on verified server-side roles only.
  * All sensitive operations create audit events.
  * No public admin endpoint.
+ *
+ * Role checks delegate to the single implementation in account.service.ts so
+ * there is exactly one authorization path. The `owner` role is a superset of
+ * every other admin role.
  */
 
-export type AdminRole = 'admin' | 'support' | 'auditor' | 'billing';
+export type AdminRole = PermissionAdminRole;
 
 /**
- * Check if a user has admin role.
+ * Check if a user has an admin role. Owners satisfy every non-owner check.
  */
-export async function isAdmin(
-  adminClient: ReturnType<typeof getSupabaseAdmin>,
-  userId: string,
-  role: AdminRole = 'admin',
-): Promise<boolean> {
-  const { data, error } = await adminClient
-    .from('admin_roles')
-    .select('id, expires_at')
-    .eq('user_id', userId)
-    .eq('role', role)
-    .eq('is_active', true)
-    .single();
-
-  if (error || !data) return false;
-
-  // Check expiration
-  if (data.expires_at && new Date(data.expires_at) < new Date()) {
-    return false;
-  }
-
-  return true;
-}
+export const isAdmin = hasAdminRoleBase;
 
 /**
  * Alias for isAdmin - used by payment routes for authorization checks.
  */
-export const hasAdminRole = isAdmin;
+export const hasAdminRole = hasAdminRoleBase;
 
 /**
  * Look up a user (admin operation).
