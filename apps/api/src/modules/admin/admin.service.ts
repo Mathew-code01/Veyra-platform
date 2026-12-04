@@ -232,6 +232,7 @@ export async function adminListUsers(
   role: AdminRole = 'admin',
   page: number = 1,
   pageSize: number = 50,
+  filters: { search?: string; status?: string } = {},
 ) {
   // Verify admin access
   if (!(await isAdmin(adminClient, adminUserId, role))) {
@@ -240,9 +241,20 @@ export async function adminListUsers(
 
   const offset = (page - 1) * pageSize;
 
-  const { data, error, count } = await adminClient
+  let query: any = adminClient
     .from('profiles')
-    .select('id, email, display_name, locale, status, created_at, updated_at, deleted_at', { count: 'exact' })
+    .select('id, email, display_name, locale, status, created_at, updated_at, deleted_at', {
+      count: 'exact',
+    });
+
+  if (filters.search) {
+    query = query.ilike('email', `%${filters.search}%`);
+  }
+  if (filters.status) {
+    query = query.eq('status', filters.status);
+  }
+
+  const { data, error, count } = await query
     .order('created_at', { ascending: false })
     .range(offset, offset + pageSize - 1);
 
@@ -250,7 +262,16 @@ export async function adminListUsers(
 
   return {
     ok: true,
-    users: (data ?? []).map((u) => ({
+    users: (data ?? []).map((u: {
+      id: string;
+      email: string;
+      display_name: string | null;
+      locale: string | null;
+      status: string;
+      created_at: string;
+      updated_at: string;
+      deleted_at: string | null;
+    }) => ({
       id: u.id,
       email: u.email,
       displayName: u.display_name ?? undefined,

@@ -62,6 +62,17 @@ export const ALL_PERMISSIONS: readonly Permission[] = [
   'ownership.transfer',
 ] as const;
 
+/** Permissions an owner may delegate. Ownership transfer is never delegable. */
+export const GRANTABLE_PERMISSIONS: readonly Permission[] = ALL_PERMISSIONS.filter(
+  (permission) => permission !== 'ownership.transfer',
+);
+
+const GRANTABLE_SET = new Set<string>(GRANTABLE_PERMISSIONS);
+
+export function isGrantablePermission(value: string): value is Permission {
+  return GRANTABLE_SET.has(value);
+}
+
 /**
  * Permission matrix. Owner is intentionally explicit (rather than a runtime
  * "all permissions" shortcut) so the matrix can be audited and tested.

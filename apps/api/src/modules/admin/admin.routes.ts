@@ -3,7 +3,11 @@ import { z } from 'zod';
 import { getSupabaseAdmin, verifyUserPassword } from '../../integrations/supabase/client.js';
 import { getEnv } from '../../config/env.js';
 import { provisionOwnerFromConfig } from './owner-provisioning.service.js';
-import { ADMIN_ROLES, ROLE_PERMISSIONS } from './permissions.js';
+import {
+  listPermissionGrants,
+  replacePermissionGrants,
+} from './permission-grants.service.js';
+import { ADMIN_ROLES, GRANTABLE_PERMISSIONS, ROLE_PERMISSIONS } from './permissions.js';
 import {
   adminLookupUser,
   adminAdjustCredits,
@@ -445,9 +449,21 @@ const adminPlugin: FastifyPluginAsync = async (fastify) => {
 
       try {
         const adminClient = getSupabaseAdmin();
-        const page = (request.query as { page?: string }).page ? parseInt(String((request.query as { page?: string }).page), 10) : 1;
-        const pageSize = (request.query as { pageSize?: string }).pageSize ? parseInt(String((request.query as { pageSize?: string }).pageSize), 10) : 50;
-        const result = await adminListUsers(adminClient, user.id, 'admin', page, pageSize);
+        const query = request.query as {
+          page?: string;
+          pageSize?: string;
+          search?: string;
+          status?: string;
+        };
+        const page = query.page ? parseInt(String(query.page), 10) : 1;
+        const pageSize = query.pageSize ? parseInt(String(query.pageSize), 10) : 50;
+        const search = (query.search ?? '').trim().slice(0, 200);
+        const status = (query.status ?? '').trim();
+        const allowedStatuses = ['active', 'suspended', 'deleted', 'pending_verification'];
+        const result = await adminListUsers(adminClient, user.id, 'admin', page, pageSize, {
+          search: search || undefined,
+          status: allowedStatuses.includes(status) ? status : undefined,
+        });
 
         if (!result.ok) {
           return reply.status(403).send({
@@ -1083,7 +1099,230 @@ const adminPlugin: FastifyPluginAsync = async (fastify) => {
       actorRoles,
       roles: ADMIN_ROLES,
       permissions: ROLE_PERMISSIONS,
+      grantablePermissions: GRANTABLE_PERMISSIONS,
     });
+  });
+
+  // --- Admin: Per-admin permission grants (owner only) ---
+  fastify.get('/permissions/grants', async (request, reply) => {
+    const requestId = request.id ?? 'unknown';
+    const query = z
+      .object({ userId: z.string().uuid() })
+      .safeParse(request.query);
+
+    if (!query.success) {
+      return reply.status(400).send({
+        ok: false,
+        requestId,
+        error: {
+          code: 'VALIDATION_ERROR',
+          message: 'Provide a valid userId.',
+          status: 400,
+        },
+      });
+    }
+
+    const authHeader = request.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      return reply.status(401).send({
+        ok: false,
+        requestId,
+        error: { code: 'UNAUTHORIZED', message: 'Missing or invalid authorization header.', status: 401 },
+      });
+    }
+
+    const user = await authenticateUser(authHeader.substring(7));
+    if (!user) {
+      return reply.status(401).send({
+        ok: false,
+        requestId,
+        error: { code: 'UNAUTHORIZED', message: 'Invalid or expired session.', status: 401 },
+      });
+    }
+
+    const adminClient = getSupabaseAdmin();
+    const actorIsOwner = await hasExactRole(adminClient, user.id, 'owner');
+    if (!actorIsOwner && user.id !== query.data.userId) {
+      return reply.status(403).send({
+        ok: false,
+        requestId,
+        error: { code: 'FORBIDDEN', message: 'Only the owner may inspect another admin’s permissions.', status: 403 },
+      });
+    }
+
+    try {
+      const grants = await listPermissionGrants(adminClient, query.data.userId);
+      return reply.send({ ok: true, requestId, userId: query.data.userId, grants });
+    } catch (err) {
+      request.log.error({ requestId, err }, 'permission grant list error');
+      return reply.status(500).send({
+        ok: false,
+        requestId,
+        error: { code: 'PERMISSION_GRANT_LIST_ERROR', message: 'Unable to list permission grants.', status: 500 },
+      });
+    }
+  });
+
+  fastify.put('/permissions/grants', async (request, reply) => {
+    const requestId = request.id ?? 'unknown';
+    const body = z
+      .object({
+        userId: z.string().uuid(),
+        permissions: z.array(z.string().min(1).max(80)).max(64),
+        reason: z.string().max(500).optional(),
+      })
+      .safeParse(request.body);
+
+    if (!body.success) {
+      return reply.status(400).send({
+        ok: false,
+        requestId,
+        error: {
+          code: 'VALIDATION_ERROR',
+          message: 'Provide a valid userId and a permission list.',
+          status: 400,
+        },
+      });
+    }
+
+    const authHeader = request.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      return reply.status(401).send({
+        ok: false,
+        requestId,
+        error: { code: 'UNAUTHORIZED', message: 'Missing or invalid authorization header.', status: 401 },
+      });
+    }
+
+    const user = await authenticateUser(authHeader.substring(7));
+    if (!user) {
+      return reply.status(401).send({
+        ok: false,
+        requestId,
+        error: { code: 'UNAUTHORIZED', message: 'Invalid or expired session.', status: 401 },
+      });
+    }
+
+    try {
+      const result = await replacePermissionGrants(
+        getSupabaseAdmin(),
+        user.id,
+        body.data.userId,
+        body.data.permissions,
+        body.data.reason,
+      );
+      return reply.send({ ok: true, requestId, userId: body.data.userId, grants: result.granted });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Unable to update permissions.';
+      const status = message.includes('Invalid permission codes') ? 400 : 403;
+      request.log.error({ requestId, err }, 'permission grant update error');
+      return reply.status(status).send({
+        ok: false,
+        requestId,
+        error: {
+          code: status === 400 ? 'INVALID_PERMISSION' : 'FORBIDDEN',
+          message,
+          status,
+        },
+      });
+    }
+  });
+
+  // --- Admin: Suspend / reactivate an account ---
+  fastify.post('/users/:userId/status', async (request, reply) => {
+    const requestId = request.id ?? 'unknown';
+
+    const params = z.object({ userId: z.string().uuid() }).safeParse(request.params);
+    const body = z
+      .object({
+        status: z.enum(['active', 'suspended']),
+        reason: z.string().min(5).max(500),
+      })
+      .safeParse(request.body);
+
+    if (!params.success || !body.success) {
+      return reply.status(400).send({
+        ok: false,
+        requestId,
+        error: {
+          code: 'VALIDATION_ERROR',
+          message: 'Provide a valid userId, status (active or suspended), and a reason.',
+          status: 400,
+        },
+      });
+    }
+
+    const authHeader = request.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      return reply.status(401).send({
+        ok: false,
+        requestId,
+        error: { code: 'UNAUTHORIZED', message: 'Missing or invalid authorization header.', status: 401 },
+      });
+    }
+
+    const user = await authenticateUser(authHeader.substring(7));
+    if (!user) {
+      return reply.status(401).send({
+        ok: false,
+        requestId,
+        error: { code: 'UNAUTHORIZED', message: 'Invalid or expired session.', status: 401 },
+      });
+    }
+
+    const adminClient = getSupabaseAdmin();
+    if (!(await hasAdminRole(adminClient, user.id, 'admin'))) {
+      return reply.status(403).send({
+        ok: false,
+        requestId,
+        error: { code: 'FORBIDDEN', message: 'Admin access required.', status: 403 },
+      });
+    }
+
+    // The owner account must never be suspended through this path.
+    if (await hasExactRole(adminClient, params.data.userId, 'owner')) {
+      return reply.status(403).send({
+        ok: false,
+        requestId,
+        error: { code: 'OWNER_PROTECTED', message: 'The owner account cannot be suspended.', status: 403 },
+      });
+    }
+
+    try {
+      const { data: updated, error } = await adminClient
+        .from('profiles')
+        .update({ status: body.data.status, updated_at: new Date().toISOString() })
+        .eq('id', params.data.userId)
+        .select('id, status')
+        .maybeSingle();
+
+      if (error) throw error;
+      if (!updated) {
+        return reply.status(404).send({
+          ok: false,
+          requestId,
+          error: { code: 'USER_NOT_FOUND', message: 'User not found.', status: 404 },
+        });
+      }
+
+      await adminClient.from('admin_audit_events').insert({
+        admin_user_id: user.id,
+        target_user_id: params.data.userId,
+        action: body.data.status === 'suspended' ? 'account_suspended' : 'account_reactivated',
+        target_type: 'account',
+        target_id: params.data.userId,
+        metadata: { reason: body.data.reason, status: body.data.status },
+      });
+
+      return reply.send({ ok: true, requestId, userId: params.data.userId, status: updated.status });
+    } catch (err) {
+      request.log.error({ requestId, err }, 'account status update error');
+      return reply.status(500).send({
+        ok: false,
+        requestId,
+        error: { code: 'ACCOUNT_STATUS_ERROR', message: 'Unable to update account status.', status: 500 },
+      });
+    }
   });
 
   // ========================================================================

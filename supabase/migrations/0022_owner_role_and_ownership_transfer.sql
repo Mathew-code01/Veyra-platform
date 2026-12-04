@@ -146,6 +146,14 @@ begin
         granted_by = excluded.granted_by,
         granted_at = now();
 
+  -- The previous owner is downgraded to admin, not left with no role.
+  -- Any other role the user already held is preserved.
+  insert into public.admin_roles (user_id, role, granted_by, granted_at, is_active)
+  values (p_actor, 'admin', p_actor, now(), true)
+  on conflict (user_id, role) do update
+    set is_active = true,
+        granted_at = now();
+
   insert into public.admin_audit_events (
     admin_user_id, target_user_id, action, target_type, target_id, metadata
   ) values (
@@ -154,7 +162,11 @@ begin
     'ownership_transferred',
     'role',
     p_target::text,
-    jsonb_build_object('reason', p_reason)
+    jsonb_build_object(
+      'reason', p_reason,
+      'previous_owner', p_actor::text,
+      'new_owner', p_target::text
+    )
   );
 end;
 $$;
@@ -180,7 +192,33 @@ $$;
 revoke all on function public.handle_new_auth_user() from public;
 
 -- ---------------------------------------------------------------------------
--- 5. Helpful index for role lookups (existing per-column indexes remain)
+-- 5. Per-admin permission grants
+-- ---------------------------------------------------------------------------
+create table if not exists public.admin_permission_grants (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references public.profiles(id) on delete cascade,
+  permission_code text not null,
+  granted_by uuid references public.profiles(id),
+  granted_at timestamptz not null default now(),
+  is_active boolean not null default true,
+  created_at timestamptz not null default now(),
+  unique (user_id, permission_code)
+);
+
+create index if not exists idx_admin_permission_grants_user
+  on public.admin_permission_grants (user_id)
+  where is_active = true;
+
+alter table public.admin_permission_grants enable row level security;
+
+-- Users may see their own grants. There is deliberately no client write
+-- policy: permissions are changed only by the owner through the API.
+create policy admin_permission_grants_own_read on public.admin_permission_grants
+  for select to authenticated
+  using (user_id = auth.uid());
+
+-- ---------------------------------------------------------------------------
+-- 6. Helpful index for role lookups (existing per-column indexes remain)
 -- ---------------------------------------------------------------------------
 create index if not exists idx_admin_roles_active_lookup
   on public.admin_roles (user_id, role)

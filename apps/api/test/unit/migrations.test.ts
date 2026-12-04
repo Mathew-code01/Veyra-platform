@@ -116,6 +116,18 @@ describe('0022 owner role and ownership transfer (structural)', () => {
     expect(sql).toMatch(/admin_audit_events/);
   });
 
+  it('downgrades the previous owner to admin during transfer', () => {
+    expect(sql).toMatch(/values \(p_actor, 'admin', p_actor, now\(\), true\)/);
+    expect(sql).toMatch(/'previous_owner', p_actor::text/);
+  });
+
+  it('creates server-only per-admin permission grants with RLS', () => {
+    expect(sql).toMatch(/create table if not exists public\.admin_permission_grants/);
+    expect(sql).toMatch(/alter table public\.admin_permission_grants enable row level security/);
+    expect(sql).toMatch(/create policy admin_permission_grants_own_read on public\.admin_permission_grants/);
+    expect(sql).toMatch(/for select to authenticated/);
+  });
+
   it('revokes direct ownership-transfer execution from client roles', () => {
     expect(sql).toMatch(/revoke all on function public\.transfer_ownership\(uuid, uuid, text\) from anon/);
     expect(sql).toMatch(/revoke all on function public\.transfer_ownership\(uuid, uuid, text\) from authenticated/);

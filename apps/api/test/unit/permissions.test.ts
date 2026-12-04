@@ -6,8 +6,10 @@ import {
   canAssignRole,
   canRevokeRole,
   hasPermission,
+  isGrantablePermission,
   permissionsForRoles,
   roleHasPermission,
+  GRANTABLE_PERMISSIONS,
 } from '../../src/modules/admin/permissions.js';
 
 describe('admin permission model', () => {
@@ -32,6 +34,13 @@ describe('admin permission model', () => {
     for (const role of ADMIN_ROLES.filter((value) => value !== 'owner')) {
       expect(roleHasPermission(role, 'ownership.transfer')).toBe(false);
     }
+  });
+
+  it('never allows ownership transfer to be delegated to another admin', () => {
+    expect(GRANTABLE_PERMISSIONS).not.toContain('ownership.transfer');
+    expect(isGrantablePermission('ownership.transfer')).toBe(false);
+    expect(isGrantablePermission('users.read')).toBe(true);
+    expect(isGrantablePermission('made.up.permission')).toBe(false);
   });
 
   it('only lets an owner grant another admin', () => {

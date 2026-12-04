@@ -13,6 +13,7 @@ import { getSupabaseAdmin, getSupabaseUser } from '../../integrations/supabase/c
 import { getEnv } from '../../config/env.js';
 import { getPasswordRecoveryRedirectOrigin } from './password-recovery-origin.js';
 import { authenticateUser } from './auth.service.js';
+import { provisionOwnerFromConfig } from '../admin/owner-provisioning.service.js';
 import {
   generateOAuthAuthorizationUrl,
   exchangeOAuthCode,
@@ -35,6 +36,52 @@ function validate<T>(schema: z.ZodType<T>, body: unknown): T {
     throw new z.ZodError(result.error.issues);
   }
   return result.data;
+}
+
+function configuredOwnerEmail(): string | null {
+  try {
+    return (getEnv().OWNER_EMAIL ?? '').trim().toLowerCase() || null;
+  } catch {
+    // Environment has not been loaded (some unit tests); provisioning is skipped.
+    return null;
+  }
+}
+
+/**
+ * Provision the configured owner after registration, verification or sign-in.
+ *
+ * This is idempotent and refuses unverified emails. It never creates an
+ * account and never grants a role to any other email. A failure is logged but
+ * never breaks the user's auth response.
+ */
+async function maybeProvisionConfiguredOwner(
+  log: { warn: (obj: unknown, message: string) => void },
+  requestId: string,
+  user: { id: string; email?: string | null; emailConfirmed: boolean },
+): Promise<void> {
+  const ownerEmail = configuredOwnerEmail();
+  if (!ownerEmail) return;
+  if ((user.email ?? '').trim().toLowerCase() !== ownerEmail) return;
+  if (!user.emailConfirmed) return;
+
+  try {
+    const result = await provisionOwnerFromConfig(getSupabaseAdmin(), {
+      ownerEmail,
+    });
+
+    if (
+      result.status !== 'provisioned' &&
+      result.status !== 'already_provisioned' &&
+      result.status !== 'owner_conflict'
+    ) {
+      log.warn(
+        { requestId, status: result.status, message: result.message, userId: user.id },
+        'configured owner provisioning did not grant a role',
+      );
+    }
+  } catch (err) {
+    log.warn({ requestId, err, userId: user.id }, 'configured owner provisioning failed');
+  }
 }
 
 const authPlugin: FastifyPluginAsync = async (fastify) => {
@@ -107,6 +154,12 @@ const authPlugin: FastifyPluginAsync = async (fastify) => {
           );
         }
 
+        await maybeProvisionConfiguredOwner(request.log, requestId, {
+          id: data.user.id,
+          email: data.user.email ?? email,
+          emailConfirmed: !!data.user.email_confirmed_at,
+        });
+
         const response = {
           ok: true,
           requestId,
@@ -178,6 +231,12 @@ const authPlugin: FastifyPluginAsync = async (fastify) => {
             },
           });
         }
+
+        await maybeProvisionConfiguredOwner(request.log, requestId, {
+          id: data.user.id,
+          email: data.user.email ?? email,
+          emailConfirmed: !!data.user.email_confirmed_at,
+        });
 
         return reply.send({
           ok: true,
