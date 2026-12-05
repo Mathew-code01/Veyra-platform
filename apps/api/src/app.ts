@@ -1,9 +1,9 @@
 import fastify from 'fastify';
 import cors from '@fastify/cors';
 import helmet from '@fastify/helmet';
-import rateLimit from '@fastify/rate-limit';
+import rateLimitPlugin from './middleware/rate-limit.ts';
 import requestIdPlugin from './middleware/request-id.ts';
-import errorHandlerPlugin from './middleware/error-handler.ts';
+import installErrorHandler from './middleware/error-handler.ts';
 import authPlugin from './modules/auth/auth.routes.ts';
 import devicesPlugin from './modules/devices/devices.routes.ts';
 import entitlementsPlugin from './modules/entitlements/entitlements.routes.ts';
@@ -31,14 +31,23 @@ import securityPlugin from './middleware/security.middleware.ts';
 import healthPlugin from './routes/health.ts';
 import { getLogger } from './lib/logger.ts';
 import { buildServerConfig } from './config/server.ts';
+import { getEnv } from './config/env.ts';
+import { configureRateLimits } from './lib/rateLimiter.ts';
 
 export async function buildApp(): Promise<ReturnType<typeof fastify>> {
   const config = buildServerConfig();
   const logger = getLogger();
+  const env = getEnv();
+
+  configureRateLimits({
+    trustProxy: env.TRUST_PROXY === 'true',
+    isProduction: config.isProduction,
+  });
 
   const app = fastify({
     logger: false,
-    requestIdHeader: config.requestIdHeader,
+    bodyLimit: env.API_BODY_LIMIT_BYTES,
+    requestTimeout: env.REQUEST_TIMEOUT_MS,
   });
 
   // Preserve exact JSON bytes for provider signature verification. The default
@@ -67,25 +76,27 @@ export async function buildApp(): Promise<ReturnType<typeof fastify>> {
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['content-type', 'authorization', config.requestIdHeader],
     credentials: false,
+    maxAge: 600,
   });
 
-  // Rate limiting (global default, tightened per-route later)
-  await app.register(rateLimit, {
-    max: 100,
-    timeWindow: 60 * 1000,
-  });
+  // Central per-endpoint rate limiting (configurable, proxy-aware, consistent 429s)
+  rateLimitPlugin(app);
 
   // Request ID + correlation
-  await app.register(requestIdPlugin, { headerName: config.requestIdHeader });
+  requestIdPlugin(app, { headerName: config.requestIdHeader });
 
-  // Structured error handling
-  await app.register(errorHandlerPlugin, { isProduction: config.isProduction });
+  // Structured error handling (installed on the root instance so it applies
+  // to every registered route).
+  installErrorHandler(app, { isProduction: config.isProduction });
 
-  // Security middleware (headers, rate limiting)
-  await app.register(securityPlugin);
+  // Security middleware (security headers)
+  securityPlugin(app);
 
-  // Health / version routes (unauthenticated, no secrets)
+  // Health / version routes (unauthenticated, no secrets). Both versioned and
+  // root paths are exposed so Render health checks can target /health or
+  // /api/v1/health without leaking infrastructure details.
   await app.register(healthPlugin, { prefix: '/api/v1' });
+  await app.register(healthPlugin);
 
   // Auth routes (registration, login, logout, profile, etc.)
   await app.register(authPlugin, { prefix: '/api/v1/auth' });

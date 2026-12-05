@@ -1,0 +1,56 @@
+# Render Blueprint for the VEYRA Platform API.
+# This file only describes infrastructure. It does not create or charge for a
+# service by itself. Secrets have no values here; set them in the Render UI.
+services:
+  - type: web
+    name: veyra-platform
+    runtime: node
+    plan: free
+    region: oregon
+    branch: main
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/v1/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: HOST
+        value: 0.0.0.0
+      - key: PAYMENT_PROVIDER
+        value: paystack
+      - key: PAYMENTS_MODE
+        value: test
+      - key: PAYMENTS_LIVE_ENABLED
+        value: "false"
+      - key: TRUST_PROXY
+        value: "true"
+      - key: RATE_LIMIT_ENABLED
+        value: "true"
+      - key: RATE_LIMIT_STORE
+        value: memory
+      - key: LOG_LEVEL
+        value: info
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_ANON_KEY
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: OWNER_EMAIL
+        sync: false
+      - key: ENTITLEMENT_SIGNING_KEY
+        sync: false
+      - key: OAUTH_STATE_SECRET
+        sync: false
+      - key: PAYSTACK_SECRET_KEY
+        sync: false
+      - key: PAYSTACK_WEBHOOK_SECRET
+        sync: false
+      - key: PAYSTACK_PUBLIC_KEY
+        sync: false
+      - key: ALLOWED_ORIGINS
+        sync: false
+      - key: CHECKOUT_REDIRECT_ORIGINS
+        sync: false
+      - key: API_BASE_URL
+        sync: false

@@ -108,16 +108,18 @@ describe('authorizeDevice', () => {
       },
       error: null,
     });
+    const eq = vi.fn().mockReturnThis();
     (mockAdminClient.from as any).mockReturnValue({
       update: vi.fn().mockReturnThis(),
-      eq: vi.fn().mockReturnThis(),
+      eq,
       select: vi.fn().mockReturnThis(),
       single: mockSingle,
     });
 
-    const result = await authorizeDevice(mockAdminClient as any, 'dev-1');
+    const result = await authorizeDevice(mockAdminClient as any, 'dev-1', 'user-1');
 
     expect(result.device.isAuthorized).toBe(true);
+    expect(eq).toHaveBeenCalledWith('user_id', 'user-1');
   });
 });
 
@@ -153,7 +155,7 @@ describe('updateDeviceLastSeen', () => {
       eq: vi.fn().mockReturnThis(),
     });
 
-    await updateDeviceLastSeen(mockAdminClient as any, 'dev-1');
+    await updateDeviceLastSeen(mockAdminClient as any, 'dev-1', 'user-1');
 
     expect(mockAdminClient.from).toHaveBeenCalledWith('devices');
   });

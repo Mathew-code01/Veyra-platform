@@ -1,4 +1,4 @@
-import type { FastifyPluginAsync } from 'fastify';
+import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { ErrorResponseSchema } from '../../../../packages/contracts/src/index.ts';
 
@@ -10,7 +10,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
 
-const errorHandlerPlugin: FastifyPluginAsync<ErrorHandlerOptions> = async (fastify, opts) => {
+/**
+ * Install the error handler at the root instance. It must NOT be registered as
+ * an encapsulated plugin, otherwise it would not apply to sibling routes.
+ */
+export function installErrorHandler(fastify: FastifyInstance, opts: ErrorHandlerOptions): void {
   const isProduction = opts.isProduction ?? false;
 
   fastify.setErrorHandler((error, request, reply) => {
@@ -26,9 +30,23 @@ const errorHandlerPlugin: FastifyPluginAsync<ErrorHandlerOptions> = async (fasti
     let code = 'INTERNAL_SERVER_ERROR';
     let message = 'An unexpected error occurred.';
 
+    const isExpectedClientError = statusCode >= 400 && statusCode < 500;
+
     if (typeof errorFields.code === 'string') code = errorFields.code;
-    if (error instanceof Error) message = error.message;
-    else if (typeof errorFields.message === 'string') message = errorFields.message;
+
+    // 4xx messages are client-safe and intentionally informative. Internal
+    // 5xx details are never exposed in production (raw SQL/provider errors).
+    if (isExpectedClientError) {
+      if (error instanceof Error && error.message) message = error.message;
+      else if (typeof errorFields.message === 'string') message = errorFields.message;
+    } else if (!isProduction) {
+      if (error instanceof Error) message = error.message;
+      else if (typeof errorFields.message === 'string') message = errorFields.message;
+    } else {
+      code = 'INTERNAL_SERVER_ERROR';
+      statusCode = 500;
+      message = 'An unexpected error occurred.';
+    }
 
     if (errorFields.validation) {
       code = 'VALIDATION_ERROR';
@@ -66,6 +84,6 @@ const errorHandlerPlugin: FastifyPluginAsync<ErrorHandlerOptions> = async (fasti
     log.warn({ statusCode, code, message }, 'handled error');
     return reply.status(statusCode).send(parsed.data);
   });
-};
+}
 
-export default errorHandlerPlugin;
+export default installErrorHandler;

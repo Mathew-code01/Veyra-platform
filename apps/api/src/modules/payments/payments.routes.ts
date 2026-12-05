@@ -284,7 +284,7 @@ const paymentsPlugin: FastifyPluginAsync = async (fastify) => {
           requestId,
           error: {
             code: 'WEBHOOK_ERROR',
-            message: err instanceof Error ? err.message : 'Webhook processing failed.',
+            message: 'Webhook processing failed.',
             status: 400,
           },
         });

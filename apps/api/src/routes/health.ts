@@ -2,11 +2,41 @@ import type { FastifyPluginAsync } from 'fastify';
 import { HealthResponseSchema, ReadinessResponseSchema, VersionResponseSchema } from '../../../../packages/contracts/src/index.ts';
 import { getLogger } from '../lib/logger.ts';
 import { buildServerConfig } from '../config/server.ts';
+import { getEnv } from '../config/env.ts';
+import { getSupabaseAdmin } from '../integrations/supabase/client.ts';
 
 const healthPlugin: FastifyPluginAsync = async (fastify) => {
   const logger = getLogger();
   const config = buildServerConfig();
   const startTime = process.uptime() * 1000;
+
+  const env = getEnv();
+
+  async function databaseDependency(): Promise<{ name: 'database'; status: 'ok' | 'error'; detail: string }> {
+    // Enabled in production by default; opt-in elsewhere to keep local tests
+    // fast and offline-safe.
+    if (!config.isProduction && env.READINESS_CHECK_DB !== 'true') {
+      return { name: 'database', status: 'ok', detail: 'not checked' };
+    }
+
+    try {
+      const client = getSupabaseAdmin();
+      const query = client.from('profiles').select('id').limit(1);
+      const timeout = new Promise<never>((_resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('timeout')), env.READINESS_TIMEOUT_MS);
+        if (typeof timer.unref === 'function') timer.unref();
+      });
+      const result = await Promise.race([query, timeout]);
+      if (result.error) {
+        logger.error({ requestId: 'readiness' }, 'readiness database check failed');
+        return { name: 'database', status: 'error', detail: 'unavailable' };
+      }
+      return { name: 'database', status: 'ok', detail: 'reachable' };
+    } catch {
+      logger.error({ requestId: 'readiness' }, 'readiness database check timed out');
+      return { name: 'database', status: 'error', detail: 'unavailable' };
+    }
+  }
 
   fastify.get('/health', async (_request, reply) => {
     const requestId = _request.id ?? 'unknown';
@@ -33,6 +63,21 @@ const healthPlugin: FastifyPluginAsync = async (fastify) => {
 
   fastify.get('/ready', async (_request, reply) => {
     const requestId = _request.id ?? 'unknown';
+    const database = await databaseDependency();
+
+    if (database.status === 'error') {
+      logger.error({ requestId }, 'readiness check failed');
+      return reply.status(503).send({
+        ok: false,
+        requestId,
+        error: {
+          code: 'NOT_READY',
+          message: 'Service is not ready.',
+          status: 503,
+        },
+      });
+    }
+
     const response = {
       ok: true,
       status: 'ok' as const,
@@ -40,7 +85,7 @@ const healthPlugin: FastifyPluginAsync = async (fastify) => {
       version: '0.1.0',
       environment: config.nodeEnv,
       uptimeMs: process.uptime() * 1000 - startTime,
-      dependencies: [{ name: 'api', status: 'ok' as const, detail: 'service ready' }],
+      dependencies: [{ name: 'api', status: 'ok' as const, detail: 'service ready' }, database],
       requestId,
     };
     const parsed = ReadinessResponseSchema.safeParse(response);

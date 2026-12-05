@@ -14,6 +14,18 @@ export const EnvSchema = z.object({
   CHECKOUT_REDIRECT_ORIGINS: z.string().optional(),
   LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace']).default('info'),
 
+  // Production network / runtime settings
+  // Only enable behind a reverse proxy you control (Render). Otherwise
+  // X-Forwarded-For is ignored so clients cannot spoof their rate-limit key.
+  TRUST_PROXY: z.enum(['true', 'false']).default('false'),
+  RATE_LIMIT_ENABLED: z.enum(['true', 'false']).default('true'),
+  RATE_LIMIT_STORE: z.enum(['memory']).default('memory'),
+  API_BODY_LIMIT_BYTES: z.coerce.number().int().positive().default(1048576),
+  REQUEST_TIMEOUT_MS: z.coerce.number().int().positive().default(30000),
+  READINESS_TIMEOUT_MS: z.coerce.number().int().positive().default(5000),
+  READINESS_CHECK_DB: z.enum(['true', 'false']).default('false'),
+  SHUTDOWN_TIMEOUT_MS: z.coerce.number().int().positive().default(10000),
+
   // Owner / founder provisioning. Server-side only. When set, the API verifies
   // this exact Supabase Auth user, requires a verified email, ensures a profile,
   // and grants the single `owner` role idempotently. Never accepted from a
@@ -49,6 +61,12 @@ export const EnvSchema = z.object({
 
   // Update signing (Phase 9)
   UPDATE_SIGNING_KEY: z.string().optional(),
+
+  // Signs offline entitlement snapshots. Must be configured in production.
+  ENTITLEMENT_SIGNING_KEY: z.string().min(16).optional(),
+
+  // Signs OAuth state so callbacks cannot be forged. Required in production.
+  OAUTH_STATE_SECRET: z.string().min(16).optional(),
 });
 
 export type Env = z.infer<typeof EnvSchema>;
@@ -77,11 +95,50 @@ export function loadEnv(): Env {
     );
   }
 
-  if (result.data.NODE_ENV === 'production' && result.data.PAYMENT_PROVIDER === 'mock') {
-    throw new Error(
-      '[veyra-platform] PAYMENT_PROVIDER=mock is not allowed in production. ' +
-        'Configure a verified payment provider before enabling production subscriptions.',
-    );
+  if (result.data.NODE_ENV === 'production') {
+    if (result.data.PAYMENT_PROVIDER === 'mock') {
+      throw new Error(
+        '[veyra-platform] PAYMENT_PROVIDER=mock is not allowed in production. ' +
+          'Configure a verified payment provider before enabling production subscriptions.',
+      );
+    }
+
+    const required = [
+      'SUPABASE_URL',
+      'SUPABASE_ANON_KEY',
+      'SUPABASE_SERVICE_ROLE_KEY',
+      'OWNER_EMAIL',
+      'ENTITLEMENT_SIGNING_KEY',
+      'OAUTH_STATE_SECRET',
+    ] as const;
+    const missing = required.filter((key) => !result.data[key]);
+    if (missing.length > 0) {
+      throw new Error(
+        `[veyra-platform] Production is missing required configuration: ${missing.join(', ')}. ` +
+          'Set these server-side variables before starting the service.',
+      );
+    }
+
+    const origins = result.data.ALLOWED_ORIGINS.split(',').map((origin) => origin.trim());
+    if (origins.includes('*')) {
+      throw new Error(
+        '[veyra-platform] ALLOWED_ORIGINS=* is not allowed in production. ' +
+          'Configure an explicit VEYRA origin allowlist.',
+      );
+    }
+
+    if (result.data.PAYMENT_PROVIDER === 'paystack') {
+      if (!result.data.PAYSTACK_SECRET_KEY || !result.data.PAYSTACK_WEBHOOK_SECRET) {
+        throw new Error(
+          '[veyra-platform] Production Paystack requires PAYSTACK_SECRET_KEY and PAYSTACK_WEBHOOK_SECRET.',
+        );
+      }
+      if (result.data.PAYMENTS_MODE === 'live' && result.data.PAYMENTS_LIVE_ENABLED !== 'true') {
+        throw new Error(
+          '[veyra-platform] PAYMENTS_MODE=live requires PAYMENTS_LIVE_ENABLED=true.',
+        );
+      }
+    }
   }
 
   cachedEnv = result.data;

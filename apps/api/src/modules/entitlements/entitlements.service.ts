@@ -1,6 +1,26 @@
 import { getSupabaseUser } from '../../integrations/supabase/client.js';
 import { getSupabaseAdmin } from '../../integrations/supabase/client.js';
+import { randomBytes } from 'node:crypto';
 import jwt, { type JwtPayload } from 'jsonwebtoken';
+
+let ephemeralDevKey: string | null = null;
+
+/**
+ * Entitlement snapshots are signed server-side. There is deliberately no
+ * known fallback key: in production the operator must configure one, and in
+ * development an ephemeral per-process key prevents forged snapshots.
+ */
+function getEntitlementSigningKey(): string {
+  const configured = process.env.ENTITLEMENT_SIGNING_KEY;
+  if (configured && configured.length >= 16) return configured;
+
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('ENTITLEMENT_SIGNING_KEY is required in production (minimum 16 characters).');
+  }
+
+  if (!ephemeralDevKey) ephemeralDevKey = randomBytes(32).toString('hex');
+  return ephemeralDevKey;
+}
 
 /**
  * Capability identifiers. These are illustrative and configurable;
@@ -144,8 +164,7 @@ export async function generateEntitlementSnapshot(
     expiresAt,
   };
 
-  const signingKey = process.env.ENTITLEMENT_SIGNING_KEY ?? 'dev-signing-key-do-not-use-in-production';
-  const snapshot = jwt.sign(payload, signingKey, { algorithm: 'HS256' });
+  const snapshot = jwt.sign(payload, getEntitlementSigningKey(), { algorithm: 'HS256' });
 
   return { snapshot, expiresAt };
 }
@@ -163,8 +182,9 @@ export function verifyEntitlementSnapshot(snapshot: string): {
   reason?: string;
 } {
   try {
-    const signingKey = process.env.ENTITLEMENT_SIGNING_KEY ?? 'dev-signing-key-do-not-use-in-production';
-    const decoded = jwt.verify(snapshot, signingKey) as JwtPayload & {
+    const decoded = jwt.verify(snapshot, getEntitlementSigningKey(), {
+      algorithms: ['HS256'],
+    }) as JwtPayload & {
       userId: string;
       entitlements: Array<{ capability: string; entitled: boolean }>;
       expiresAt: string;

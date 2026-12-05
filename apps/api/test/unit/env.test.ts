@@ -43,6 +43,15 @@ describe('loadEnv', () => {
   it('isProduction/isDevelopment/isTest reflect NODE_ENV', () => {
     process.env.NODE_ENV = 'production';
     process.env.PAYMENT_PROVIDER = 'paystack';
+    process.env.SUPABASE_URL = 'https://example.supabase.co';
+    process.env.SUPABASE_ANON_KEY = 'test-anon';
+    process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-service';
+    process.env.OWNER_EMAIL = 'founder@example.com';
+    process.env.ENTITLEMENT_SIGNING_KEY = 'test-entitlement-signing-key-123';
+    process.env.OAUTH_STATE_SECRET = 'test-oauth-state-secret-123';
+    process.env.PAYSTACK_SECRET_KEY = 'test-secret';
+    process.env.PAYSTACK_WEBHOOK_SECRET = 'test-webhook';
+    process.env.ALLOWED_ORIGINS = 'https://example.com';
     loadEnv();
     expect(isProduction()).toBe(true);
     expect(isDevelopment()).toBe(false);

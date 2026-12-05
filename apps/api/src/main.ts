@@ -45,6 +45,28 @@ async function main() {
     const host = process.env.HOST ?? (config.isProduction ? '0.0.0.0' : '127.0.0.1');
     await app.listen({ port: config.port, host });
     logger.info({ port: config.port, apiVersion: config.apiVersion }, 'server listening');
+
+    let shuttingDown = false;
+    const shutdown = async (signal: string) => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      logger.info({ signal }, 'graceful shutdown started');
+      try {
+        const timeout = new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, getEnv().SHUTDOWN_TIMEOUT_MS);
+          if (typeof timer.unref === 'function') timer.unref();
+        });
+        await Promise.race([app.close(), timeout]);
+        logger.info({ signal }, 'graceful shutdown complete');
+        process.exit(0);
+      } catch (err) {
+        logger.error({ err }, 'graceful shutdown failed');
+        process.exit(1);
+      }
+    };
+
+    process.on('SIGTERM', () => void shutdown('SIGTERM'));
+    process.on('SIGINT', () => void shutdown('SIGINT'));
   } catch (err) {
     logger.fatal({ err }, 'failed to start server');
     process.exit(1);

@@ -162,11 +162,16 @@ export async function listDevices(userClient: SupabaseClient, userId: string) {
  * Authorize a device (server-side operation). Sets is_authorized=true.
  * Only callable via trusted server code with service_role.
  */
-export async function authorizeDevice(adminClient: SupabaseClient, deviceId: string) {
+export async function authorizeDevice(
+  adminClient: SupabaseClient,
+  deviceId: string,
+  userId: string,
+) {
   const { data, error } = await adminClient
     .from('devices')
     .update({ is_authorized: true })
     .eq('id', deviceId)
+    .eq('user_id', userId)
     .select('id, installation_id, device_name, platform, is_authorized, is_revoked, last_seen_at, created_at')
     .single();
 
@@ -225,7 +230,15 @@ export async function revokeDeviceSessions(adminClient: SupabaseClient, deviceId
 /**
  * Update device last_seen timestamp.
  */
-export async function updateDeviceLastSeen(adminClient: SupabaseClient, deviceId: string) {
-  await adminClient.from('devices').update({ last_seen_at: new Date().toISOString() }).eq('id', deviceId);
+export async function updateDeviceLastSeen(
+  adminClient: SupabaseClient,
+  deviceId: string,
+  userId: string,
+) {
+  await adminClient
+    .from('devices')
+    .update({ last_seen_at: new Date().toISOString() })
+    .eq('id', deviceId)
+    .eq('user_id', userId);
 }
 

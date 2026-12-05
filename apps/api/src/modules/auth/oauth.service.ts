@@ -1,5 +1,5 @@
 import { getSupabaseAdmin } from '../../integrations/supabase/client.js';
-import crypto from 'crypto';
+import { createOAuthState } from './oauth-state.js';
 
 export type OAuthProvider = 'google' | 'github';
 
@@ -23,13 +23,6 @@ export type OAuthProvider = 'google' | 'github';
  */
 
 const SUPPABASE_CALLBACK_BASE = 'https://cyoavpeazeatnlnfbbag.supabase.co/auth/v1/callback';
-
-/**
- * Generate a CSRF state token.
- */
-function generateState(): string {
-  return crypto.randomBytes(16).toString('hex');
-}
 
 /**
  * Get the OAuth provider configuration from environment.
@@ -101,7 +94,7 @@ export function generateOAuthAuthorizationUrl(
     throw new Error(`OAuth provider not configured: ${provider}`);
   }
 
-  const state = generateState();
+  const state = createOAuthState(provider);
 
   const params = new URLSearchParams({
     client_id: config.clientId,

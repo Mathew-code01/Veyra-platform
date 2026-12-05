@@ -67,6 +67,14 @@ export function getSupabaseUser(accessToken: string): SupabaseClient {
   const cached = userClients.get(accessToken);
   if (cached) return cached;
 
+  // Bound the cache: access tokens must not accumulate indefinitely in a
+  // long-running Render process.
+  const MAX_CACHED_USER_CLIENTS = 500;
+  if (userClients.size >= MAX_CACHED_USER_CLIENTS) {
+    const oldest = userClients.keys().next().value;
+    if (oldest !== undefined) userClients.delete(oldest);
+  }
+
   const client = createClient(env.SUPABASE_URL, env.SUPABASE_ANON_KEY, {
     global: { headers: { Authorization: `Bearer ${accessToken}` } },
     auth: { persistSession: false, autoRefreshToken: false },

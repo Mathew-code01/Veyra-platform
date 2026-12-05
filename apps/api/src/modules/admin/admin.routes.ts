@@ -456,7 +456,8 @@ const adminPlugin: FastifyPluginAsync = async (fastify) => {
           status?: string;
         };
         const page = query.page ? parseInt(String(query.page), 10) : 1;
-        const pageSize = query.pageSize ? parseInt(String(query.pageSize), 10) : 50;
+        const pageSizeRaw = query.pageSize ? parseInt(String(query.pageSize), 10) : 50;
+        const pageSize = Math.min(100, Math.max(1, Number.isFinite(pageSizeRaw) ? pageSizeRaw : 50));
         const search = (query.search ?? '').trim().slice(0, 200);
         const status = (query.status ?? '').trim();
         const allowedStatuses = ['active', 'suspended', 'deleted', 'pending_verification'];
@@ -2005,8 +2006,19 @@ const adminPlugin: FastifyPluginAsync = async (fastify) => {
         });
       }
 
+      const adminClient = getSupabaseAdmin();
+      if (
+        !(await hasAdminRole(adminClient, user.id, 'billing')) &&
+        !(await hasAdminRole(adminClient, user.id, 'admin'))
+      ) {
+        return reply.status(403).send({
+          ok: false,
+          requestId,
+          error: { code: 'FORBIDDEN', message: 'Billing administrator access is required.', status: 403 },
+        });
+      }
+
       try {
-        const adminClient = getSupabaseAdmin();
         const result = await getStoredExchangeRate(adminClient, baseCurrency, targetCurrency);
         return reply.send({ ok: true, requestId, rate: result });
       } catch (err) {

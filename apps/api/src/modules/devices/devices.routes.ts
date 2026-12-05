@@ -97,7 +97,7 @@ const devicesPlugin: FastifyPluginAsync = async (fastify) => {
         );
 
         // Update last seen
-        await updateDeviceLastSeen(adminClient, result.device.id);
+        await updateDeviceLastSeen(adminClient, result.device.id, user.id);
 
         return reply.status(201).send({
           ok: true,
@@ -213,7 +213,7 @@ const devicesPlugin: FastifyPluginAsync = async (fastify) => {
 
       try {
         const adminClient = getSupabaseAdmin();
-        const result = await authorizeDevice(adminClient, deviceId);
+        const result = await authorizeDevice(adminClient, deviceId, user.id);
 
         return reply.send({
           ok: true,
@@ -329,7 +329,7 @@ const devicesPlugin: FastifyPluginAsync = async (fastify) => {
 
       try {
         const adminClient = getSupabaseAdmin();
-        await updateDeviceLastSeen(adminClient, deviceId);
+        await updateDeviceLastSeen(adminClient, deviceId, user.id);
 
         return reply.send({ ok: true, requestId });
       } catch (err) {

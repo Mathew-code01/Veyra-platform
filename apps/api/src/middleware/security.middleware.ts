@@ -9,7 +9,7 @@
  * * Content type validation
  */
 
-import type { FastifyPluginAsync } from 'fastify';
+import type { FastifyInstance } from 'fastify';
 
 interface RateLimitEntry {
   count: number;
@@ -87,8 +87,7 @@ export const authRateLimiter = new AuthRateLimiter(5, 15 * 60 * 1000); // 5 atte
  * Security middleware plugin.
  * Adds security headers and request size limits.
  */
-const securityPlugin: FastifyPluginAsync = async (fastify) => {
-  // Add security headers
+export function installSecurityHeaders(fastify: FastifyInstance): void {
   fastify.addHook('onRequest', async (_request, reply) => {
     // Prevent MIME type sniffing
     reply.header('X-Content-Type-Options', 'nosniff');
@@ -97,9 +96,9 @@ const securityPlugin: FastifyPluginAsync = async (fastify) => {
     // Referrer policy
     reply.header('Referrer-Policy', 'strict-origin-when-cross-origin');
   });
-};
+}
 
-export default securityPlugin;
+export default installSecurityHeaders;
 
 /**
  * Log a security-relevant event.

@@ -14,6 +14,7 @@ import { getEnv } from '../../config/env.js';
 import { getPasswordRecoveryRedirectOrigin } from './password-recovery-origin.js';
 import { authenticateUser } from './auth.service.js';
 import { provisionOwnerFromConfig } from '../admin/owner-provisioning.service.js';
+import { verifyOAuthState } from './oauth-state.js';
 import {
   generateOAuthAuthorizationUrl,
   exchangeOAuthCode,
@@ -723,7 +724,7 @@ const authPlugin: FastifyPluginAsync = async (fastify) => {
         });
       }
 
-      const { provider, code } = body;
+      const { provider, code, state } = body;
 
       if (!isOAuthProviderConfigured(provider)) {
         return reply.status(400).send({
@@ -732,6 +733,18 @@ const authPlugin: FastifyPluginAsync = async (fastify) => {
           error: {
             code: 'PROVIDER_NOT_CONFIGURED',
             message: `OAuth provider not configured: ${provider}`,
+            status: 400,
+          },
+        });
+      }
+
+      if (!verifyOAuthState(state, provider)) {
+        return reply.status(400).send({
+          ok: false,
+          requestId,
+          error: {
+            code: 'INVALID_OAUTH_STATE',
+            message: 'OAuth state is invalid or expired.',
             status: 400,
           },
         });
