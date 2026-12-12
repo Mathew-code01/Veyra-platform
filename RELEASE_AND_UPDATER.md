@@ -2,7 +2,9 @@
 
 ## Overview
 
-Veyra Platform provides release metadata and authorized download metadata for desktop automatic updates. Installer packages live in object storage (Cloudflare R2 or equivalent), not in the API deployment filesystem.
+Veyra Platform provides release metadata and authorized download metadata for desktop automatic updates. Installer packages live outside the API deployment filesystem: initially on GitHub Releases (free-first public distribution with `release-manifest.json` and `electron-updater` YAML metadata), with optional migration to Cloudflare R2 object storage and platform-authorized downloads once configured.
+
+Note: Public desktop installation and updates do not require a paid account or platform authentication. Platform `/api/v1/releases/*` endpoints are available for authenticated desktop clients, staged rollouts, and admin release revocation.
 
 ## Release Channels
 
