@@ -42,9 +42,10 @@ async function main() {
   }
 
   try {
-    const host = process.env.HOST ?? (config.isProduction ? '0.0.0.0' : '127.0.0.1');
-    await app.listen({ port: config.port, host });
-    logger.info({ port: config.port, apiVersion: config.apiVersion }, 'server listening');
+    const port = Number(process.env.PORT) || config.port;
+    const host = config.isProduction ? '0.0.0.0' : (process.env.HOST ?? '127.0.0.1');
+    await app.listen({ port, host });
+    logger.info({ port, host, apiVersion: config.apiVersion }, 'server listening');
 
     let shuttingDown = false;
     const shutdown = async (signal: string) => {
