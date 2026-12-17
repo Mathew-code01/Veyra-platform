@@ -114,6 +114,7 @@ export const ProfileResponseSchema = z.object({
   profile: z.object({
     id: z.string(),
     email: z.string(),
+    emailConfirmed: z.boolean(),
     displayName: z.string().optional(),
     locale: z.string(),
     status: z.string(),
@@ -183,6 +184,7 @@ export const OAuthInitiateResponseSchema = z.object({
   provider: OAuthProviderSchema,
   authorizationUrl: z.string().url(),
   state: z.string(),
+  codeVerifier: z.string(),
 });
 
 export type OAuthInitiateResponse = z.infer<typeof OAuthInitiateResponseSchema>;
@@ -191,6 +193,7 @@ export const OAuthCallbackRequestSchema = z.object({
   provider: OAuthProviderSchema,
   code: z.string().min(1),
   state: z.string().min(1),
+  codeVerifier: z.string().min(1),
   redirectTo: z.string().url().optional(),
 });
 
@@ -232,6 +235,7 @@ export const AccountLinkRequestSchema = z.object({
   provider: OAuthProviderSchema,
   code: z.string().min(1),
   state: z.string().min(1),
+  codeVerifier: z.string().min(1).optional(),
 });
 
 export type AccountLinkRequest = z.infer<typeof AccountLinkRequestSchema>;

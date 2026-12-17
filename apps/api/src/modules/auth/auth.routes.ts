@@ -21,6 +21,7 @@ import {
   ensureProfileForOAuthUser,
   isOAuthProviderConfigured,
   getConfiguredOAuthProviders,
+  resolveOAuthCallbackUrl,
 } from './oauth.service.js';
 import desktopAuthPlugin from './desktop-auth.routes.js';
 import {
@@ -113,12 +114,23 @@ const authPlugin: FastifyPluginAsync = async (fastify) => {
 
       try {
         const supabase = getSupabaseAdmin();
+        const allowedOrigins = getEnv().ALLOWED_ORIGINS.split(',');
+        const websiteOrigin =
+          getPasswordRecoveryRedirectOrigin(request.headers.origin, allowedOrigins) ??
+          getPasswordRecoveryRedirectOrigin(process.env.WEBSITE_URL, allowedOrigins);
+        const emailRedirectTo = websiteOrigin
+          ? `${websiteOrigin}/auth/verify-email`
+          : undefined;
+        if (!emailRedirectTo) {
+          request.log.warn(
+            { requestId },
+            'registration email redirect origin is not allowlisted; relying on Supabase Site URL',
+          );
+        }
         const { data, error } = await supabase.auth.signUp({
           email,
           password,
-          options: {
-            emailRedirectTo: `${request.headers.origin || ''}/auth/verify-email`,
-          },
+          ...(emailRedirectTo ? { options: { emailRedirectTo } } : {}),
         });
 
         if (error || !data.user) {
@@ -222,13 +234,21 @@ const authPlugin: FastifyPluginAsync = async (fastify) => {
         });
 
         if (error || !data.user) {
-          return reply.status(401).send({
+          const errorCode =
+            (error as { code?: string } | null)?.code ?? '';
+          const errorMessage = (error?.message ?? '').toLowerCase();
+          const needsConfirmation =
+            errorCode === 'email_not_confirmed' ||
+            errorMessage.includes('email not confirmed');
+          return reply.status(needsConfirmation ? 403 : 401).send({
             ok: false,
             requestId,
             error: {
-              code: 'INVALID_CREDENTIALS',
-              message: 'Invalid email or password.',
-              status: 401,
+              code: needsConfirmation ? 'EMAIL_NOT_CONFIRMED' : 'INVALID_CREDENTIALS',
+              message: needsConfirmation
+                ? 'Please confirm your email address before signing in. Check your inbox for the confirmation link.'
+                : 'Invalid email or password.',
+              status: needsConfirmation ? 403 : 401,
             },
           });
         }
@@ -484,6 +504,7 @@ const authPlugin: FastifyPluginAsync = async (fastify) => {
           profile: {
             id: profile.id,
             email: profile.email,
+            emailConfirmed: user.emailConfirmed,
             displayName: profile.display_name ?? undefined,
             locale: profile.locale,
             status: profile.status,
@@ -600,6 +621,7 @@ const authPlugin: FastifyPluginAsync = async (fastify) => {
           profile: {
             id: profile.id,
             email: profile.email,
+            emailConfirmed: user.emailConfirmed,
             displayName: profile.display_name ?? undefined,
             locale: profile.locale,
             status: profile.status,
@@ -676,9 +698,20 @@ const authPlugin: FastifyPluginAsync = async (fastify) => {
       }
 
       try {
-        const { authorizationUrl, state } = generateOAuthAuthorizationUrl(
-          provider,
-        );
+        if (body.redirectTo && !resolveOAuthCallbackUrl(body.redirectTo)) {
+          return reply.status(400).send({
+            ok: false,
+            requestId,
+            error: {
+              code: 'VALIDATION_ERROR',
+              message: 'OAuth redirect URL is not an allowlisted Website callback.',
+              status: 400,
+            },
+          });
+        }
+
+        const { authorizationUrl, state, codeVerifier } =
+          generateOAuthAuthorizationUrl(provider, body.redirectTo);
 
         return reply.send({
           ok: true,
@@ -686,6 +719,7 @@ const authPlugin: FastifyPluginAsync = async (fastify) => {
           provider,
           authorizationUrl,
           state,
+          codeVerifier,
         });
       } catch (err) {
         request.log.error({ requestId, err }, 'oauth authorize error');
@@ -756,10 +790,13 @@ const authPlugin: FastifyPluginAsync = async (fastify) => {
           adminClient,
           provider,
           code,
+          body.codeVerifier,
         );
 
         // Ensure profile exists for the OAuth user
         await ensureProfileForOAuthUser(adminClient, result.user.id, result.user.email);
+
+        await maybeProvisionConfiguredOwner(request.log, requestId, result.user);
 
         return reply.send({
           ok: true,
@@ -782,7 +819,7 @@ const authPlugin: FastifyPluginAsync = async (fastify) => {
           requestId,
           error: {
             code: 'OAUTH_CALLBACK_ERROR',
-            message: err instanceof Error ? err.message : 'OAuth callback failed.',
+            message: 'Unable to complete provider sign-in. Please try again or use email and password.',
             status: 400,
           },
         });
@@ -846,6 +883,7 @@ const authPlugin: FastifyPluginAsync = async (fastify) => {
           adminClient,
           provider,
           code,
+          body.codeVerifier ?? '',
         );
 
         // Verify the linked account matches the current user

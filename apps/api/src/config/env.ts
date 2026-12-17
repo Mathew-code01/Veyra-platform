@@ -52,6 +52,9 @@ export const EnvSchema = z.object({
   GITHUB_CLIENT_ID: z.string().optional(),
   GITHUB_CLIENT_SECRET: z.string().optional(),
   OAUTH_REDIRECT_BASE_URL: z.string().url().optional(),
+  // Canonical public Website origin used for auth email redirects and the
+  // OAuth callback. Must also appear in ALLOWED_ORIGINS.
+  WEBSITE_URL: z.string().url().optional(),
 
   // Email (mock until provider configured)
   EMAIL_PROVIDER: z.enum(['mock', 'smtp']).default('mock'),
