@@ -52,10 +52,36 @@ describe('loadEnv', () => {
     process.env.PAYSTACK_SECRET_KEY = 'test-secret';
     process.env.PAYSTACK_WEBHOOK_SECRET = 'test-webhook';
     process.env.ALLOWED_ORIGINS = 'https://example.com';
+    process.env.WEBSITE_URL = 'https://example.com';
     loadEnv();
     expect(isProduction()).toBe(true);
     expect(isDevelopment()).toBe(false);
     expect(isTest()).toBe(false);
+  });
+
+  it('requires WEBSITE_URL to be an HTTPS origin in ALLOWED_ORIGINS in production', () => {
+    process.env.NODE_ENV = 'production';
+    process.env.PAYMENT_PROVIDER = 'paystack';
+    process.env.SUPABASE_URL = 'https://example.supabase.co';
+    process.env.SUPABASE_ANON_KEY = 'test-anon';
+    process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-service';
+    process.env.OWNER_EMAIL = 'founder@example.com';
+    process.env.ENTITLEMENT_SIGNING_KEY = 'test-entitlement-signing-key-123';
+    process.env.OAUTH_STATE_SECRET = 'test-oauth-state-secret-123';
+    process.env.PAYSTACK_SECRET_KEY = 'test-secret';
+    process.env.PAYSTACK_WEBHOOK_SECRET = 'test-webhook';
+    process.env.ALLOWED_ORIGINS = 'https://example.com';
+
+    delete process.env.WEBSITE_URL;
+    expect(() => loadEnv()).toThrow(/WEBSITE_URL/);
+
+    resetEnv();
+    process.env.WEBSITE_URL = 'http://example.com';
+    expect(() => loadEnv()).toThrow(/must use HTTPS/);
+
+    resetEnv();
+    process.env.WEBSITE_URL = 'https://other.example.com';
+    expect(() => loadEnv()).toThrow(/ALLOWED_ORIGINS/);
   });
 
   it('rejects the mock payment provider in production', () => {

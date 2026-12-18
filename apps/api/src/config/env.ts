@@ -113,6 +113,7 @@ export function loadEnv(): Env {
       'OWNER_EMAIL',
       'ENTITLEMENT_SIGNING_KEY',
       'OAUTH_STATE_SECRET',
+      'WEBSITE_URL',
     ] as const;
     const missing = required.filter((key) => !result.data[key]);
     if (missing.length > 0) {
@@ -127,6 +128,20 @@ export function loadEnv(): Env {
       throw new Error(
         '[veyra-platform] ALLOWED_ORIGINS=* is not allowed in production. ' +
           'Configure an explicit VEYRA origin allowlist.',
+      );
+    }
+
+    const websiteUrl = result.data.WEBSITE_URL;
+    if (!websiteUrl) {
+      throw new Error('[veyra-platform] WEBSITE_URL is required in production.');
+    }
+    const website = new URL(websiteUrl);
+    if (website.protocol !== 'https:') {
+      throw new Error('[veyra-platform] WEBSITE_URL must use HTTPS in production.');
+    }
+    if (!origins.includes(website.origin)) {
+      throw new Error(
+        '[veyra-platform] WEBSITE_URL origin must be listed in ALLOWED_ORIGINS.',
       );
     }
 
