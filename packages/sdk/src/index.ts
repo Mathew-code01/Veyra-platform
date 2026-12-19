@@ -320,6 +320,7 @@ export class VeyraClient {
       provider: 'google' | 'github';
       authorizationUrl: string;
       state: string;
+      codeVerifier: string;
     }>('POST', API_PATHS.authOAuthAuthorize, body, { auth: false });
   }
 
@@ -327,6 +328,7 @@ export class VeyraClient {
     provider: 'google' | 'github';
     code: string;
     state: string;
+    codeVerifier: string;
     redirectTo?: string;
   }) {
     return this.request<{
@@ -349,6 +351,7 @@ export class VeyraClient {
     provider: 'google' | 'github';
     code: string;
     state: string;
+    codeVerifier?: string;
   }) {
     return this.request<{
       ok: boolean;

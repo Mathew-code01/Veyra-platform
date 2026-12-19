@@ -52,6 +52,9 @@ export const EnvSchema = z.object({
   GITHUB_CLIENT_ID: z.string().optional(),
   GITHUB_CLIENT_SECRET: z.string().optional(),
   OAUTH_REDIRECT_BASE_URL: z.string().url().optional(),
+  // Canonical public Website origin used for auth email redirects and the
+  // OAuth callback. Must also appear in ALLOWED_ORIGINS.
+  WEBSITE_URL: z.string().url().optional(),
 
   // Email (mock until provider configured)
   EMAIL_PROVIDER: z.enum(['mock', 'smtp']).default('mock'),
@@ -110,6 +113,7 @@ export function loadEnv(): Env {
       'OWNER_EMAIL',
       'ENTITLEMENT_SIGNING_KEY',
       'OAUTH_STATE_SECRET',
+      'WEBSITE_URL',
     ] as const;
     const missing = required.filter((key) => !result.data[key]);
     if (missing.length > 0) {
@@ -124,6 +128,20 @@ export function loadEnv(): Env {
       throw new Error(
         '[veyra-platform] ALLOWED_ORIGINS=* is not allowed in production. ' +
           'Configure an explicit VEYRA origin allowlist.',
+      );
+    }
+
+    const websiteUrl = result.data.WEBSITE_URL;
+    if (!websiteUrl) {
+      throw new Error('[veyra-platform] WEBSITE_URL is required in production.');
+    }
+    const website = new URL(websiteUrl);
+    if (website.protocol !== 'https:') {
+      throw new Error('[veyra-platform] WEBSITE_URL must use HTTPS in production.');
+    }
+    if (!origins.includes(website.origin)) {
+      throw new Error(
+        '[veyra-platform] WEBSITE_URL origin must be listed in ALLOWED_ORIGINS.',
       );
     }
 
