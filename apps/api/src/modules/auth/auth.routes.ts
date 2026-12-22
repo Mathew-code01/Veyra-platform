@@ -306,10 +306,48 @@ const authPlugin: FastifyPluginAsync = async (fastify) => {
       }
 
       const accessToken = authHeader.substring(7);
+      const user = await authenticateUser(accessToken);
+
+      if (!user) {
+        return reply.status(401).send({
+          ok: false,
+          requestId,
+          error: {
+            code: 'UNAUTHORIZED',
+            message: 'Invalid or expired session.',
+            status: 401,
+          },
+        });
+      }
 
       try {
-        const supabase = getSupabaseUser(accessToken);
-        await supabase.auth.signOut();
+        // An unauthenticated client instance has no persisted session, so
+        // supabase.auth.signOut() was a no-op. Use the admin API to revoke the
+        // presented session server-side; scope 'local' leaves the user's other
+        // devices signed in.
+        const supabase = getSupabaseAdmin();
+        const { error } = await supabase.auth.admin.signOut(accessToken, 'local');
+
+        if (error) {
+          request.log.error(
+            {
+              requestId,
+              userId: user.id,
+              status: error.status,
+              code: error.code,
+            },
+            'logout session revocation failed',
+          );
+          return reply.status(500).send({
+            ok: false,
+            requestId,
+            error: {
+              code: 'LOGOUT_ERROR',
+              message: 'An unexpected error occurred during logout.',
+              status: 500,
+            },
+          });
+        }
 
         return reply.send({ ok: true, requestId });
       } catch (err) {

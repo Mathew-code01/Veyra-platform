@@ -43,6 +43,38 @@ export async function registerDevice(
   platform?: string,
   deviceLimit?: number,
 ) {
+  const credentialHash = generateDeviceCredentialHash(installationId);
+
+  // Re-registering the same installation (retry after pending approval, app
+  // restart, or browser sign-in retry) returns the existing record so it can
+  // never reset approval state or create duplicate rows.
+  const { data: existing, error: existingError } = await adminClient
+    .from('devices')
+    .select('id, installation_id, device_name, platform, is_authorized, is_revoked, last_seen_at, created_at')
+    .eq('user_id', userId)
+    .eq('installation_id', installationId)
+    .order('created_at', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  if (existingError) throw existingError;
+
+  if (existing) {
+    return {
+      device: {
+        id: existing.id,
+        installationId: existing.installation_id,
+        deviceName: existing.device_name ?? undefined,
+        platform: existing.platform ?? undefined,
+        isAuthorized: existing.is_authorized,
+        isRevoked: existing.is_revoked,
+        lastSeenAt: existing.last_seen_at ?? undefined,
+        createdAt: existing.created_at,
+      },
+      deviceCredentialHash: credentialHash,
+    };
+  }
+
   // Enforce device limit if provided
   if (deviceLimit !== undefined && deviceLimit > 0) {
     const authorizedCount = await countAuthorizedDevices(adminClient, userId);
@@ -50,8 +82,6 @@ export async function registerDevice(
       throw new Error(`Device limit reached (${deviceLimit} authorized devices)`);
     }
   }
-
-  const credentialHash = generateDeviceCredentialHash(installationId);
 
   const { data, error } = await adminClient
     .from('devices')

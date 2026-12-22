@@ -48,6 +48,21 @@ describe('generateDeviceCredentialHash', () => {
 });
 
 describe('registerDevice', () => {
+  function mockLookup(maybeSingle: ReturnType<typeof vi.fn>) {
+    const chain: any = {
+      select: vi.fn(),
+      eq: vi.fn(),
+      order: vi.fn(),
+      limit: vi.fn(),
+      maybeSingle,
+    };
+    chain.select.mockReturnValue(chain);
+    chain.eq.mockReturnValue(chain);
+    chain.order.mockReturnValue(chain);
+    chain.limit.mockReturnValue(chain);
+    return chain;
+  }
+
   it('creates a device with is_authorized=false and returns credential hash', async () => {
     const mockSingle = vi.fn().mockResolvedValue({
       data: {
@@ -62,10 +77,14 @@ describe('registerDevice', () => {
       },
       error: null,
     });
-    (mockAdminClient.from as any).mockReturnValue({
-      insert: vi.fn().mockReturnThis(),
+    const insert = vi.fn().mockReturnValue({
       select: vi.fn().mockReturnThis(),
       single: mockSingle,
+    });
+    const lookup = mockLookup(vi.fn().mockResolvedValue({ data: null, error: null }));
+    (mockAdminClient.from as any).mockReturnValue({
+      ...lookup,
+      insert,
     });
 
     const result = await registerDevice(mockAdminClient as any, 'user-1', 'install-123', 'My Device', 'windows');
@@ -74,6 +93,31 @@ describe('registerDevice', () => {
     expect(result.device.isRevoked).toBe(false);
     expect(result.deviceCredentialHash).toBeDefined();
     expect(result.deviceCredentialHash.length).toBe(64);
+    expect(insert).toHaveBeenCalledWith(expect.objectContaining({ is_authorized: false }));
+  });
+
+  it('returns the existing device for the same installation without resetting approval', async () => {
+    const insert = vi.fn();
+    const lookup = mockLookup(vi.fn().mockResolvedValue({
+      data: {
+        id: 'dev-existing',
+        installation_id: 'install-123',
+        device_name: 'My Device',
+        platform: 'windows',
+        is_authorized: true,
+        is_revoked: false,
+        last_seen_at: null,
+        created_at: '2026-01-01T00:00:00Z',
+      },
+      error: null,
+    }));
+    (mockAdminClient.from as any).mockReturnValue({ ...lookup, insert });
+
+    const result = await registerDevice(mockAdminClient as any, 'user-1', 'install-123', 'My Device', 'windows');
+
+    expect(insert).not.toHaveBeenCalled();
+    expect(result.device.id).toBe('dev-existing');
+    expect(result.device.isAuthorized).toBe(true);
   });
 
   it('throws on database error', async () => {
@@ -81,10 +125,13 @@ describe('registerDevice', () => {
       data: null,
       error: { message: 'Duplicate installation ID' },
     });
+    const lookup = mockLookup(vi.fn().mockResolvedValue({ data: null, error: null }));
     (mockAdminClient.from as any).mockReturnValue({
-      insert: vi.fn().mockReturnThis(),
-      select: vi.fn().mockReturnThis(),
-      single: mockSingle,
+      ...lookup,
+      insert: vi.fn().mockReturnValue({
+        select: vi.fn().mockReturnThis(),
+        single: mockSingle,
+      }),
     });
 
     await expect(
