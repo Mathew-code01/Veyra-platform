@@ -57,10 +57,20 @@ export async function buildApp(): Promise<ReturnType<typeof fastify>> {
   app.addContentTypeParser('application/json', { parseAs: 'string' }, (request, body, done) => {
     const rawBody = typeof body === 'string' ? body : body.toString('utf8');
     (request as typeof request & { rawBody?: string }).rawBody = rawBody;
+    // Endpoints such as logout take no body. An empty JSON payload is valid
+    // for them; routes that require fields still reject undefined via Zod.
+    if (rawBody.trim() === '') {
+      done(null, undefined);
+      return;
+    }
     try {
       done(null, JSON.parse(rawBody));
-    } catch (error) {
-      done(error as Error);
+    } catch {
+      const parseError = Object.assign(new SyntaxError('Request body is not valid JSON.'), {
+        statusCode: 400,
+        code: 'INVALID_JSON',
+      });
+      done(parseError);
     }
   });
 
