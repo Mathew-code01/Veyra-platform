@@ -9,7 +9,11 @@ import {
   OAuthCallbackRequestSchema,
   AccountLinkRequestSchema,
 } from '../../../../../packages/contracts/src/index.ts';
-import { getSupabaseAdmin, getSupabaseUser } from '../../integrations/supabase/client.js';
+import {
+  createSupabaseAuthClient,
+  getSupabaseAdmin,
+  getSupabaseUser,
+} from '../../integrations/supabase/client.js';
 import { getEnv } from '../../config/env.js';
 import { getPasswordRecoveryRedirectOrigin } from './password-recovery-origin.js';
 import { authenticateUser } from './auth.service.js';
@@ -113,7 +117,7 @@ const authPlugin: FastifyPluginAsync = async (fastify) => {
       const { email, password } = body;
 
       try {
-        const supabase = getSupabaseAdmin();
+        const authClient = createSupabaseAuthClient();
         const allowedOrigins = getEnv().ALLOWED_ORIGINS.split(',');
         const websiteOrigin =
           getPasswordRecoveryRedirectOrigin(request.headers.origin, allowedOrigins) ??
@@ -127,7 +131,7 @@ const authPlugin: FastifyPluginAsync = async (fastify) => {
             'registration email redirect origin is not allowlisted; relying on Supabase Site URL',
           );
         }
-        const { data, error } = await supabase.auth.signUp({
+        const { data, error } = await authClient.auth.signUp({
           email,
           password,
           ...(emailRedirectTo ? { options: { emailRedirectTo } } : {}),
@@ -149,7 +153,10 @@ const authPlugin: FastifyPluginAsync = async (fastify) => {
         // The DB trigger added in migration 0022 normally creates it; this
         // upsert keeps the path working before the migration is applied and
         // avoids duplicate-key failures. Errors are logged, not swallowed.
-        const { error: profileError } = await supabase.from('profiles').upsert(
+        // The shared admin client is used directly so signUp's user session
+        // cannot replace its service-role Authorization header.
+        const adminClient = getSupabaseAdmin();
+        const { error: profileError } = await adminClient.from('profiles').upsert(
           {
             id: data.user.id,
             email: data.user.email ?? email,
@@ -227,8 +234,8 @@ const authPlugin: FastifyPluginAsync = async (fastify) => {
       const { email, password } = body;
 
       try {
-        const supabase = getSupabaseAdmin();
-        const { data, error } = await supabase.auth.signInWithPassword({
+        const authClient = createSupabaseAuthClient();
+        const { data, error } = await authClient.auth.signInWithPassword({
           email,
           password,
         });
@@ -325,8 +332,8 @@ const authPlugin: FastifyPluginAsync = async (fastify) => {
         // supabase.auth.signOut() was a no-op. Use the admin API to revoke the
         // presented session server-side; scope 'local' leaves the user's other
         // devices signed in.
-        const supabase = getSupabaseAdmin();
-        const { error } = await supabase.auth.admin.signOut(accessToken, 'local');
+        const authClient = createSupabaseAuthClient();
+        const { error } = await authClient.auth.admin.signOut(accessToken, 'local');
 
         if (error) {
           request.log.error(
@@ -389,8 +396,8 @@ const authPlugin: FastifyPluginAsync = async (fastify) => {
       const { refreshToken } = body;
 
       try {
-        const supabase = getSupabaseAdmin();
-        const { data, error } = await supabase.auth.refreshSession({
+        const authClient = createSupabaseAuthClient();
+        const { data, error } = await authClient.auth.refreshSession({
           refresh_token: refreshToken,
         });
 
@@ -467,8 +474,8 @@ const authPlugin: FastifyPluginAsync = async (fastify) => {
       }
 
       try {
-        const supabase = getSupabaseAdmin();
-        await supabase.auth.resetPasswordForEmail(email, {
+        const authClient = createSupabaseAuthClient();
+        await authClient.auth.resetPasswordForEmail(email, {
           redirectTo: `${redirectOrigin}/reset-password`,
         });
 

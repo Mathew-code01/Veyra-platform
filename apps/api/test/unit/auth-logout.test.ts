@@ -3,12 +3,14 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import authPlugin from '../../src/modules/auth/auth.routes.js';
 
 const mocks = vi.hoisted(() => ({
+  createSupabaseAuthClient: vi.fn(),
   getSupabaseAdmin: vi.fn(),
   getSupabaseUser: vi.fn(),
   authenticateUser: vi.fn(),
 }));
 
 vi.mock('../../src/integrations/supabase/client.js', () => ({
+  createSupabaseAuthClient: mocks.createSupabaseAuthClient,
   getSupabaseAdmin: mocks.getSupabaseAdmin,
   getSupabaseUser: mocks.getSupabaseUser,
 }));
@@ -28,8 +30,11 @@ describe('POST /api/v1/auth/logout', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     adminSignOut = vi.fn().mockResolvedValue({ data: null, error: null });
-    mocks.getSupabaseAdmin.mockReturnValue({
+    mocks.createSupabaseAuthClient.mockReturnValue({
       auth: { admin: { signOut: adminSignOut } },
+    });
+    mocks.getSupabaseAdmin.mockReturnValue({
+      auth: { admin: { signOut: vi.fn() } },
     });
     mocks.authenticateUser.mockResolvedValue({
       id: 'user-1',
@@ -51,6 +56,9 @@ describe('POST /api/v1/auth/logout', () => {
       expect(response.json()).toMatchObject({ ok: true });
       expect(mocks.authenticateUser).toHaveBeenCalledWith('access-token-1');
       expect(adminSignOut).toHaveBeenCalledWith('access-token-1', 'local');
+      // Logout revokes via an isolated auth client, never the shared admin client.
+      expect(mocks.createSupabaseAuthClient).toHaveBeenCalled();
+      expect(mocks.getSupabaseAdmin).not.toHaveBeenCalled();
       expect(mocks.getSupabaseUser).not.toHaveBeenCalled();
     } finally {
       await app.close();

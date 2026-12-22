@@ -1,4 +1,4 @@
-import fastify from 'fastify';
+import fastify, { LogController, type FastifyBaseLogger } from 'fastify';
 import cors from '@fastify/cors';
 import helmet from '@fastify/helmet';
 import rateLimitPlugin from './middleware/rate-limit.ts';
@@ -34,7 +34,7 @@ import { buildServerConfig } from './config/server.ts';
 import { getEnv } from './config/env.ts';
 import { configureRateLimits } from './lib/rateLimiter.ts';
 
-export async function buildApp(): Promise<ReturnType<typeof fastify>> {
+export async function buildApp() {
   const config = buildServerConfig();
   const logger = getLogger();
   const env = getEnv();
@@ -45,7 +45,11 @@ export async function buildApp(): Promise<ReturnType<typeof fastify>> {
   });
 
   const app = fastify({
-    logger: false,
+    // Bind the shared pino instance so request.log calls in route catch blocks
+    // and the centralized error handler are actually emitted. With logger:false
+    // request.log is a no-op, which hid production failures from Render logs.
+    loggerInstance: logger as unknown as FastifyBaseLogger,
+    logController: new LogController({ disableRequestLogging: true }),
     bodyLimit: env.API_BODY_LIMIT_BYTES,
     requestTimeout: env.REQUEST_TIMEOUT_MS,
   });
