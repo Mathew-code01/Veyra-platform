@@ -45,6 +45,34 @@ export function getSupabaseAdmin(): SupabaseClient {
   return adminClient;
 }
 
+/**
+ * Create a fresh ephemeral Supabase Auth client.
+ *
+ * GoTrue session methods (signUp, signInWithPassword, refreshSession,
+ * resetPasswordForEmail) mutate the in-memory session on the client they are
+ * called on. Using the shared admin client for those operations would replace
+ * its service-role Authorization header with the end user's JWT, after which
+ * subsequent "admin" database queries run as that user and fail RLS checks.
+ * Keep auth mutations isolated from the shared database admin client.
+ */
+export function createSupabaseAuthClient(): SupabaseClient {
+  const env = getEnv();
+  if (!env.SUPABASE_URL || !env.SUPABASE_SERVICE_ROLE_KEY) {
+    throw new Error(
+      '[veyra-platform] Supabase auth client requires SUPABASE_URL and ' +
+        'SUPABASE_SERVICE_ROLE_KEY. Set these server-side before using auth operations.',
+    );
+  }
+
+  return createClient(env.SUPABASE_URL, env.SUPABASE_SERVICE_ROLE_KEY, {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false,
+      detectSessionInUrl: false,
+    },
+  });
+}
+
 let userClients = new Map<string, SupabaseClient>();
 
 /**

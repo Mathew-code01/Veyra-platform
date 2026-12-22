@@ -8,6 +8,7 @@ import {
 
 // Mock the Supabase client factory
 vi.mock('../../src/integrations/supabase/client.js', () => ({
+  createSupabaseAuthClient: vi.fn(),
   getSupabaseAdmin: vi.fn(),
   getSupabaseUser: vi.fn(),
   resetSupabaseClients: vi.fn(),

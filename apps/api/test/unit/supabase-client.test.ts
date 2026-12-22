@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import {
+  createSupabaseAuthClient,
   getSupabaseAdmin,
   getSupabaseUser,
   resetSupabaseClients,
@@ -58,6 +59,21 @@ describe('Supabase client factory', () => {
     const admin = getSupabaseAdmin();
     const user = getSupabaseUser('user-jwt');
     expect(admin).not.toBe(user);
+  });
+
+  it('createSupabaseAuthClient returns fresh instances isolated from the shared admin client', () => {
+    process.env.SUPABASE_URL = 'https://example.supabase.co';
+    process.env.SUPABASE_SERVICE_ROLE_KEY = 'service-role-secret';
+    loadEnv();
+    const admin = getSupabaseAdmin();
+    const authA = createSupabaseAuthClient();
+    const authB = createSupabaseAuthClient();
+    expect(authA).not.toBe(admin);
+    expect(authB).not.toBe(admin);
+    // Fresh per call so one user's GoTrue session cannot leak into another flow.
+    expect(authA).not.toBe(authB);
+    // Creating an auth client must not replace the cached admin client.
+    expect(getSupabaseAdmin()).toBe(admin);
   });
 
   it('resetSupabaseClients clears cached admin client', () => {
